@@ -6,6 +6,8 @@ import { createPortal } from "react-dom"; // 【v8_7_40】3コマ回転の動き
 //   学校名があればそちらが優先される。初期設定より前の段階でもヘッダーに正しい名前が出る）。
 //   config.js は必ず src/ フォルダに置き、実際の値が入っていること（空欄のままだと動かない）。
 import { SUPABASE_URL, SUPABASE_KEY, SCHOOL_NAME } from "./config.js";
+// 【v8_7_89】ログインを許すドメインも config.js から読む（書いていない古い config.js でも動くよう、まとめて読み込んで確かめる）
+import * as SCHOOL_CONFIG from "./config.js";
 // 【v8_7_88】先生の氏名と管理者のアドレスに鍵をかけて保存する（学校の外の Supabase に置かない）
 import { isNameKey, loadNameKey, saveNameKey, nameKeyFromHash, newNameKey, sealData, unsealData, withNameKey } from "./nameVault.js";
 import QRCode from "qrcode"; // 【v8_7_88】QR コードはブラウザの中で作る（鍵の入った URL を外のサービスに送らない）
@@ -19,7 +21,7 @@ const IS_DEMO=(()=>{
 
 // ── アプリのバージョン ───────────────────────────────────────────────────────
 // ヘッダーの学校名のとなりに表示される。新しい版を出すたびにこの値を更新する。
-const APP_VERSION="8_7_88";
+const APP_VERSION="8_7_89";
 // 【v8_7_40】プレビューのときだけ、コミット番号の先頭7文字（vite.config.js で埋め込み）。本番では空
 const BUILD_TAG=(typeof __BUILD_TAG__!=="undefined"&&__BUILD_TAG__)||"";
 
@@ -228,7 +230,10 @@ const shortenUrl=async(url)=>{
   return url;
 };
 const GOOGLE_CLIENT_ID="31518455298-i37bj8u4u0mtb97cs26e1e23angk87rr.apps.googleusercontent.com";
-const ALLOWED_DOMAINS=["tonami-city.ed.jp","p1.coralnet.or.jp"];
+// 【v8_7_89】学校ごとの値なので config.js に移した（以前はここに直接書いてあり、他校ではログインできなかった）。
+//   config.js に ALLOWED_DOMAINS がないときは、ドメインで制限しない（管理者かどうかは admins の表で決まる）
+const ALLOWED_DOMAINS=Array.isArray(SCHOOL_CONFIG.ALLOWED_DOMAINS)?SCHOOL_CONFIG.ALLOWED_DOMAINS.map(d=>String(d).trim().toLowerCase()).filter(Boolean):[];
+const EMAIL_EXAMPLE=`teacher@${ALLOWED_DOMAINS[0]||"〇〇.ed.jp"}`;
 
 
 function LoginScreen({onLogin}){
@@ -314,7 +319,7 @@ export function AuthWrapper(){
         const applySession=async(session)=>{
           if(session?.user){
             const email=session.user.email||"";
-            const domain=email.split("@")[1]||"";
+            const domain=(email.split("@")[1]||"").toLowerCase();
             // ドメイン制限（許可外なら即サインアウト）
             if(ALLOWED_DOMAINS.length&&!ALLOWED_DOMAINS.includes(domain)){
               await sb.auth.signOut();
@@ -7658,7 +7663,7 @@ function SetupModal({schoolName,setSchoolName,adminEmails,setAdminEmails,classes
               <div style={{display:"flex",gap:6}}>
                 <input value={newEmail} onChange={e=>setNewEmail(e.target.value)}
                   onKeyDown={e=>{if(e.key==="Enter")handleAddAdmin();}}
-                  placeholder="例：teacher@tonami-city.ed.jp" style={{...INP,marginBottom:0}}/>
+                  placeholder={"例："+EMAIL_EXAMPLE} style={{...INP,marginBottom:0}}/>
                 <button onClick={handleAddAdmin} disabled={adminBusy}
                   style={BTN("#1E3A5F","white",{opacity:adminBusy?0.6:1})}>＋ 登録</button>
               </div>
@@ -11372,7 +11377,7 @@ function AdminManagerModal({currentEmail,onClose}){
           <div style={{display:"flex",gap:8,marginBottom:8}}>
             <input value={input} onChange={e=>setInput(e.target.value)}
               onKeyDown={e=>{if(e.key==="Enter")handleAdd();}}
-              placeholder="例: teacher@tonami-city.ed.jp"
+              placeholder={"例: "+EMAIL_EXAMPLE}
               style={{flex:1,padding:"9px 12px",border:"1.5px solid #CBD5E1",borderRadius:8,fontSize:13}}/>
             <button onClick={handleAdd} disabled={busy}
               style={{padding:"9px 18px",background:"#0F766E",color:"#fff",border:"none",borderRadius:8,
