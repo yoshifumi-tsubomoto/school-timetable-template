@@ -6,6 +6,11 @@ import { createPortal } from "react-dom"; // 【v8_7_40】3コマ回転の動き
 //   学校名があればそちらが優先される。初期設定より前の段階でもヘッダーに正しい名前が出る）。
 //   config.js は必ず src/ フォルダに置き、実際の値が入っていること（空欄のままだと動かない）。
 import { SUPABASE_URL, SUPABASE_KEY, SCHOOL_NAME } from "./config.js";
+// 【v8_7_89】ログインを許すドメインも config.js から読む（書いていない古い config.js でも動くよう、まとめて読み込んで確かめる）
+import * as SCHOOL_CONFIG from "./config.js";
+// 【v8_7_88】先生の氏名と管理者のアドレスに鍵をかけて保存する（学校の外の Supabase に置かない）
+import { isNameKey, loadNameKey, saveNameKey, nameKeyFromHash, newNameKey, sealData, unsealData, withNameKey } from "./nameVault.js";
+import QRCode from "qrcode"; // 【v8_7_88】QR コードはブラウザの中で作る（鍵の入った URL を外のサービスに送らない）
 
 // ── 体験モード判定 ────────────────────────────────────────────────────────────
 // URL に ?demo=1 が付いていればデモ（体験版）。ログイン不要・保存はメモリのみ・
@@ -16,7 +21,7 @@ const IS_DEMO=(()=>{
 
 // ── アプリのバージョン ───────────────────────────────────────────────────────
 // ヘッダーの学校名のとなりに表示される。新しい版を出すたびにこの値を更新する。
-const APP_VERSION="8_7_50";
+const APP_VERSION="8_7_89";
 // 【v8_7_40】プレビューのときだけ、コミット番号の先頭7文字（vite.config.js で埋め込み）。本番では空
 const BUILD_TAG=(typeof __BUILD_TAG__!=="undefined"&&__BUILD_TAG__)||"";
 
@@ -106,12 +111,22 @@ const sbRemoveAdmin = async (email) =>
     headers: { 'Prefer': 'return=minimal' },
   });
 
+// ── 氏名の鍵（v8_7_88）────────────────────────────────────────────────────────
+// key：このブラウザの鍵（管理者）。locked：鍵のかかったデータなのに鍵がない／ちがう → 保存を止める
+// （鍵なしで保存すると、先生の氏名が ID に置きかわったまま上書きされてしまうため）
+const NAME_VAULT={key:null,locked:false};
+const sealForSave=async(data)=>{
+  if(IS_DEMO)return data;
+  if(NAME_VAULT.locked||!isNameKey(NAME_VAULT.key))throw new Error('氏名の鍵がないため、保存を止めています');
+  return sealData(data,NAME_VAULT.key);
+};
+
 // ── 複数世代バックアップ ──────────────────────────────────────────────────────
 const sbSaveBackup = async (data, label) =>
   sbFetch('/rest/v1/timetable_backups', {
     method: 'POST',
     headers: { 'Prefer': 'return=minimal' },
-    body: JSON.stringify({ data, label }),
+    body: JSON.stringify({ data: await sealForSave(data), label }),
   });
 
 const sbListBackups = async () => {
@@ -171,8 +186,9 @@ const sbDeleteToken=async(token)=>
   sbFetch(`/rest/v1/timetable_tokens?token=eq.${token}`,{method:'DELETE'});
 
 // ── 公開データ管理 ────────────────────────────────────────────────────────────
-const sbPublish=async(data)=>
-  sbFetch('/rest/v1/timetable_published?id=eq.main',{
+const sbPublish=async(data)=>{
+  data=await sealForSave(data); // 【v8_7_88】
+  return sbFetch('/rest/v1/timetable_published?id=eq.main',{
     method:'PATCH',
     headers:{'Prefer':'return=minimal'},
     body:JSON.stringify({data,published_at:new Date().toISOString()}),
@@ -186,6 +202,7 @@ const sbPublish=async(data)=>
       });
     }
   });
+};
 
 const sbGetPublished=async()=>{
   const res=await sbFetch('/rest/v1/timetable_published?id=eq.main');
@@ -213,7 +230,10 @@ const shortenUrl=async(url)=>{
   return url;
 };
 const GOOGLE_CLIENT_ID="31518455298-i37bj8u4u0mtb97cs26e1e23angk87rr.apps.googleusercontent.com";
-const ALLOWED_DOMAINS=["tonami-city.ed.jp","p1.coralnet.or.jp"];
+// 【v8_7_89】学校ごとの値なので config.js に移した（以前はここに直接書いてあり、他校ではログインできなかった）。
+//   config.js に ALLOWED_DOMAINS がないときは、ドメインで制限しない（管理者かどうかは admins の表で決まる）
+const ALLOWED_DOMAINS=Array.isArray(SCHOOL_CONFIG.ALLOWED_DOMAINS)?SCHOOL_CONFIG.ALLOWED_DOMAINS.map(d=>String(d).trim().toLowerCase()).filter(Boolean):[];
+const EMAIL_EXAMPLE=`teacher@${ALLOWED_DOMAINS[0]||"〇〇.ed.jp"}`;
 
 
 function LoginScreen({onLogin}){
@@ -299,7 +319,7 @@ export function AuthWrapper(){
         const applySession=async(session)=>{
           if(session?.user){
             const email=session.user.email||"";
-            const domain=email.split("@")[1]||"";
+            const domain=(email.split("@")[1]||"").toLowerCase();
             // ドメイン制限（許可外なら即サインアウト）
             if(ALLOWED_DOMAINS.length&&!ALLOWED_DOMAINS.includes(domain)){
               await sb.auth.signOut();
@@ -409,6 +429,54 @@ const isDayFullyAbsent=(teacher,day)=>PERIODS.every(p=>!isSlotAvailable(teacher,
 
 const localStr=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
 const todayStr=()=>localStr(new Date());
+const NO_ITEMS=Object.freeze([]); // 【v8_7_80】索引に無いときに返す空の配列（書き換えない）
+// 【v8_7_80】変更（changes）・基本時間割（base）の配列ごとに、「日付|時限」「曜日|時限」の索引を1度だけ作って覚えておく（配列が新しくなったら作り直す）。
+//   案を探す計算（3コマ回転の候補さがしなど）は、その時間の授業を何千回も数えるので、毎回全件を端から調べると遅い。
+//   返す配列は、元の配列と同じ並び順。呼ぶ側は、今までと同じ条件で絞る（結果は同じ）。
+const _chgIdx=new WeakMap(),_baseIdx=new WeakMap();
+const _mkIdx=(arr,keyOf)=>{const m=new Map();arr.forEach(x=>{const k=keyOf(x);const a=m.get(k);if(a)a.push(x);else m.set(k,[x]);});return m;};
+const chgAtOf=(arr,d,p)=>{let m=_chgIdx.get(arr);if(!m){m=_mkIdx(arr,c=>c.date+"|"+c.period);_chgIdx.set(arr,m);}return m.get(d+"|"+p)||NO_ITEMS;};
+const baseAtOf=(arr,d,p)=>{let m=_baseIdx.get(arr);if(!m){m=_mkIdx(arr,b=>b.day+"|"+b.period);_baseIdx.set(arr,m);}return m.get(d+"|"+p)||NO_ITEMS;};
+// 【v8_7_79】A週・B週の授業が、その週（ab＝"A"/"B"。分からなければ null）に実際にあるか。
+//   同じ判定が、駒を落としたときの処理などに12か所、別々に書かれていたので、ここに1つにまとめた（中身は同じ）。
+const abWeekOk=(e,ab)=>!e.altWeek||!ab||e.altWeek===ab;
+// 【v8_7_84】日課変更：その日・その時限に実際にある授業（数え方を1つにまとめたもの）。
+//   変更の授業（取消・出張などの印は除く）＋基本時間割の授業（日課パターンで引く。A/B週・変更の授業が入った学級・
+//   「元の授業を隠す印（_removed）」で隠れるものは除く）。出張・行事などの印（isBlocked）では、授業は隠れない（表と同じ）。
+//   o.ab＝今週のA/B、o.bIds＝待機の駒、o.ex＝いないものとする駒、o.pos＝仮に動かした駒の位置 {id:{date,period}}（o.byId で駒を引く）。
+const patDayOfSv=(sv,date,pp)=>{const pt=(sv.dayPatterns||[]).find(dp=>dp.date===date);return pt?.periods?.[String(pp)]?.day||pt?.useDay||dowOf(date);};
+const patPerOfSv=(sv,date,pp)=>{const pt=(sv.dayPatterns||[]).find(dp=>dp.date===date);const v=pt?.periods?.[String(pp)]?.period;return v!=null?v:pp;};
+const lessonsAtOf=(sv,dt,pp,o={})=>{
+  const ex=o.ex,pos=o.pos,bIds=o.bIds;
+  const gone=x=>(ex&&ex.has(x.id))||(bIds&&bIds.has(x.id))||(pos&&pos[x.id]);
+  const pd=patDayOfSv(sv,dt,pp),pq=patPerOfSv(sv,dt,pp);
+  const here=chgAtOf(sv.changes||[],dt,pp).filter(c=>c.date===dt&&c.period===pp);
+  const chg=here.filter(c=>!c._removed&&!c.isBlocked&&c.subject&&!gone(c));
+  const repl=new Set(chg.flatMap(c=>c.classIds||[]));
+  const rem=here.filter(c=>c._removed);
+  const bs=baseAtOf(sv.base||[],pd,pq).filter(b=>b.day===pd&&b.period===pq&&!b.isBlocked&&abWeekOk(b,o.ab)&&!gone(b)
+    &&!(b.classIds||[]).some(c=>repl.has(c))
+    &&!rem.some(r=>(r.classIds||[]).some(c=>(b.classIds||[]).includes(c))
+      &&(!(r.teacherIds||[]).length||(r.teacherIds||[]).some(t=>(b.teacherIds||[]).includes(t)))));
+  const res=[...chg,...bs];
+  if(pos&&o.byId)Object.keys(pos).forEach(k=>{const v=pos[k];if(v&&v.date===dt&&v.period===pp){const e=o.byId.get(k);if(e&&!(ex&&ex.has(e.id)))res.push(e);}});
+  return res;
+};
+// 【v8_7_84】日課変更：その日・その時限に、学級の行事・休みの印（先生の無い isBlocked）がある学級。案さがしでは、その学級の授業の行き先にしない
+const clsBlockedOf=(sv,dt,pp)=>new Set(chgAtOf(sv.changes||[],dt,pp).filter(c=>c.date===dt&&c.period===pp&&c.isBlocked&&!c._removed&&!(c.teacherIds||[]).length).flatMap(c=>c.classIds||[]));
+const clsFreeOf=(sv,piece,dt,pp)=>{if(!dt)return true;const st=clsBlockedOf(sv,dt,pp);return!(piece.classIds||[]).some(c=>st.has(c));};
+// 【v8_7_85】基本時間割：その曜日・時限にある授業（出張などの印・待機の駒・除く駒は数えない）。o.ab があればその週の授業だけ
+const baseLessonsOf=(arr,day,pp,o={})=>baseAtOf(arr||[],day,pp).filter(b=>b.day===day&&b.period===pp&&!b.isBlocked&&!b._removed&&abWeekOk(b,o.ab)
+  &&!(o.bIds&&o.bIds.has(b.id))&&!(o.ex&&o.ex.has(b.id)));
+// A週とB週の授業は、同じ時間にあってもぶつからない
+const abClash=(x,y)=>!(x.altWeek&&y.altWeek&&x.altWeek!==y.altWeek);
+// 同じ授業（同じ教科・同じ学級・同じ先生）か。v8_7_40 から使い、v8_7_86 でドラッグ中の判定からも使えるよう、ここへ移した
+const sameLessonAs=(x,y)=>{
+  if(!x||!y||(x.subject||"")!==(y.subject||""))return false;
+  const xc=x.classIds||[],yc=y.classIds||[],xt=x.teacherIds||[],yt=y.teacherIds||[];
+  return xc.length===yc.length&&xc.every(c=>yc.includes(c))&&xt.length===yt.length&&xt.every(t=>yt.includes(t));
+};
+const byIdOf=sv=>new Map([...(sv.changes||[]),...(sv.base||[])].map(x=>[String(x.id),x]));
 const getMon=ds=>{const d=new Date(ds+"T00:00:00"),w=d.getDay();d.setDate(d.getDate()+(w===0?-6:1-w));return localStr(d);};
 const addD=(ds,n)=>{const d=new Date(ds+"T00:00:00");d.setDate(d.getDate()+n);return localStr(d);};
 const wkDates=m=>Array.from({length:5},(_,i)=>addD(m,i));
@@ -452,7 +520,7 @@ if(typeof document!=="undefined"&&!document.getElementById("conflict-pulse-style
     td.candidate-both-pulse::before   { animation: candPulseFade 0.7s ease-in-out infinite; box-shadow: inset 0 0 0 4px #2563EB; background: rgba(37,99,235,0.24); }
     /* 【v8_7_43】「〇曜〇限」に乗せて点滅させている間は、動きのプレビュー（番号・矢印・薄い駒）を薄くして、点滅を見えるようにする */
     .rp-overlay { transition: opacity 0.15s; }
-    body[data-slot-pulse="1"] .rp-overlay { opacity: 0.12; }
+    body[data-slot-pulse="1"] .rp-overlay { opacity: 0.6; } /* 【v8_7_60】0.12 → 0.6。案の行はほとんどが「〇曜〇限」のリンクなので、乗せるたびに矢印がほぼ消えていた。点滅は透けて見える濃さにとどめる */
     /* 【v8_7_24】ホバー用の直接ハイライト（状態を更新せずDOMで当てる。再描画が起きず点滅が安定する） */
     td.hover-target-pulse { position: relative; }
     td.hover-target-pulse::before { content:""; position:absolute; inset:0; pointer-events:none; z-index:9; border-radius:2px; animation: candPulseFade 0.7s ease-in-out infinite; box-shadow: inset 0 0 0 4px #16A34A; background: rgba(22,163,74,0.22); }
@@ -564,7 +632,7 @@ function genBase(){
 }
 
 // ── 体験版データ（庄川中の実構造を匿名化: 学校名/学級名/教師名のみダミー。ID・時間割・合同・通級・会議は実物）──
-const DEMO_DATA={"schoolName":"みどり野中学校（体験版）","classes":[{"id":"1-1","name":"1年A組"},{"id":"2-1","name":"2年A組"},{"id":"特支1","name":"つばさ2年"},{"id":"c1777991594895","name":"ひまわり2年"},{"id":"2-2","name":"3年A組"},{"id":"c1777991582711","name":"つばさ3年"},{"id":"c1777991605023","name":"ひまわり3年"},{"id":"c1778042181266","name":"通級1年"},{"id":"c1778042184836","name":"通級2年A"},{"id":"c1778042189316","name":"通級2年B"},{"id":"c1778042260582","name":"通級3年"},{"id":"c1779948886215","name":"アップ"}],"teachers":[{"id":"T01","name":"森田","asgn":[{"c":"2-2","n":3,"s":"国語"},{"c":"1-1","n":4,"s":"国語"}]},{"id":"T41783","name":"大西","asgn":[{"c":"1-1","n":3,"s":"体育"},{"c":"2-1","n":3,"s":"体育"},{"c":"c1777991605023","n":1,"s":"理科"},{"c":"c1777991605023","n":3,"s":"英語"},{"c":"c1777991594895","n":3,"s":"英語"},{"c":"c1777991594895","n":3,"s":"数学"},{"c":"c1777991605023","n":3,"s":"数学"}]},{"id":"T05","name":"林","asgn":[{"c":"1-1","n":3,"s":"理科"},{"c":"c1777991605023","n":3,"s":"社会"},{"c":"特支1","n":1,"s":"国語"},{"c":"1-1","n":1,"s":"道徳"},{"c":"1-1","n":2,"s":"総合"},{"c":"c1777991594895","n":3,"s":"社会"},{"c":"2-2","n":5,"s":"理科"}]},{"id":"T03","name":"岡本","asgn":[{"c":"1-1","n":3,"s":"社会"},{"c":"2-1","n":3,"s":"社会"},{"c":"2-2","n":4,"s":"社会"},{"c":"c1777991594895","n":1,"s":"理科"},{"c":"c1777991605023","n":1,"s":"社会"},{"c":"1-1","n":1,"s":"特別活動"},{"c":"1-1","n":1,"s":"道徳"},{"c":"1-1","n":2,"s":"総合"},{"c":"c1779948886215","n":2,"s":"自立"}]},{"id":"T02","name":"清水","asgn":[{"c":"2-1","n":4,"s":"国語"},{"c":"c1777991594895","n":4,"s":"国語"},{"c":"c1777991594895","n":3,"s":"理科"},{"c":"c1777991594895","n":1,"s":"自立"},{"c":"c1777991605023","n":1,"s":"自立"},{"c":"c1777991594895","n":1,"s":"特別活動"},{"c":"c1777991605023","n":1,"s":"特別活動"},{"c":"c1777991594895","n":1,"s":"総合"},{"c":"c1777991605023","n":1,"s":"総合"},{"c":"c1777991605023","n":3,"s":"国語"},{"c":"c1777991605023","n":4,"s":"理科"}]},{"id":"T07","name":"西村","asgn":[{"c":"1-1","n":2,"s":"音楽"},{"c":"2-1","n":1,"s":"音楽"},{"c":"2-2","n":1,"s":"音楽"},{"c":"c1777991582711","n":3,"s":"国語"},{"c":"特支1","n":3,"s":"国語"},{"c":"2-1","n":1,"s":"特別活動"},{"c":"2-1","n":1,"s":"道徳"},{"c":"2-1","n":2,"s":"総合"},{"c":"特支1","n":3,"s":"社会"},{"c":"c1777991582711","n":5,"s":"社会"},{"c":"c1779948886215","n":2,"s":"自立"}]},{"id":"T06","name":"中島","asgn":[{"c":"2-1","n":4,"s":"理科"},{"c":"c1777991605023","n":1,"s":"数学"},{"c":"2-1","n":1,"s":"道徳"},{"c":"c1778042181266","n":2,"s":"自立"},{"c":"c1778042189316","n":1,"s":"自立"},{"c":"c1778042260582","n":2,"s":"自立"},{"c":"c1778042184836","n":2,"s":"自立"}]},{"id":"T64123","name":"石川","asgn":[{"c":"1-1","n":4,"s":"英語"},{"c":"2-1","n":4,"s":"英語"},{"c":"2-2","n":4,"s":"英語"},{"c":"2-2","n":1,"s":"道徳"},{"c":"2-2","n":2,"s":"総合"},{"c":"c1779948886215","n":2,"s":"自立"}]},{"id":"T04","name":"河野","asgn":[{"c":"1-1","n":4,"s":"数学"},{"c":"2-1","n":3,"s":"数学"},{"c":"2-2","n":4,"s":"数学"},{"c":"c1777991582711","n":1,"s":"数学"},{"c":"2-2","n":1,"s":"特別活動"},{"c":"2-2","n":1,"s":"道徳"},{"c":"2-2","n":2,"s":"総合"}]},{"id":"T45259","name":"横山","asgn":[{"c":"2-2","n":3,"s":"体育"},{"c":"特支1","n":1,"s":"特別活動"},{"c":"c1777991582711","n":1,"s":"特別活動"},{"c":"特支1","n":1,"s":"自立"},{"c":"c1777991582711","n":1,"s":"自立"},{"c":"特支1","n":1,"s":"作業"},{"c":"c1777991582711","n":1,"s":"作業"},{"c":"c1777991582711","n":3,"s":"英語"},{"c":"特支1","n":3,"s":"英語"},{"c":"特支1","n":3,"s":"理科"},{"c":"c1777991582711","n":3,"s":"理科"},{"c":"特支1","n":3,"s":"数学"},{"c":"c1777991582711","n":3,"s":"数学"},{"c":"特支1","n":1,"s":"道徳"},{"c":"c1777991582711","n":1,"s":"道徳"}]},{"id":"T49453","name":"上田","asgn":[{"c":"1-1","n":1,"s":"技術"},{"c":"2-1","n":1,"s":"技術"},{"c":"2-2","n":1,"s":"技術"}],"unavailableSlots":["月-1","月-2","月-3","月-4","月-5","月-6","水-1","水-2","水-3","水-4","水-5","水-6","木-1","木-2","木-3","木-4","木-5","木-6","金-1","金-2","金-3","金-4","金-5","金-6"]},{"id":"T37619","name":"木下","asgn":[{"c":"1-1","n":2,"s":"美術"},{"c":"2-1","n":1,"s":"美術"},{"c":"2-2","n":1,"s":"美術"}],"unavailableSlots":["月-1","月-2","月-3","月-4","月-5","月-6","火-1","火-2","火-3","火-4","火-5","火-6","水-1","水-2","水-3","水-4","水-5","水-6","金-1","金-2","金-3","金-4","金-5","金-6"]},{"id":"T59147","name":"藤井","asgn":[{"c":"1-1","n":1,"s":"家庭"},{"c":"2-1","n":1,"s":"家庭"},{"c":"2-2","n":1,"s":"家庭"}],"unavailableSlots":["月-1","月-2","月-3","月-4","月-5","月-6","火-1","火-2","火-3","火-4","火-5","火-6","水-1","水-2","水-3","水-4","水-5","水-6","金-1","金-2","金-3","金-4","金-5","金-6"]},{"id":"T51994","name":"スミス","asgn":[{"c":"1-1","n":4,"s":"英語"},{"c":"2-1","n":4,"s":"英語"},{"c":"2-2","n":3,"s":"英語"},{"c":"特支1","n":1,"s":"英語"},{"c":"c1777991582711","n":1,"s":"英語"},{"c":"c1777991594895","n":1,"s":"英語"},{"c":"c1777991605023","n":1,"s":"英語"}]}],"subjects":["国語","社会","数学","理科","英語","音楽","美術","体育","技術","家庭","道徳","総合","特別活動","自立","作業"],"base":[{"id":1,"day":"月","note":"","period":1,"subject":"英語","classIds":["1-1"],"teacherIds":["T51994","T64123"]},{"id":2,"day":"月","period":2,"subject":"社会","classIds":["1-1"],"teacherIds":["T03"]},{"id":3,"day":"月","period":3,"subject":"体育","classIds":["1-1"],"teacherIds":["T41783"]},{"id":5,"day":"月","period":5,"subject":"理科","classIds":["1-1"],"teacherIds":["T05"]},{"id":8,"day":"火","period":2,"subject":"技術","classIds":["1-1"],"teacherIds":["T49453"]},{"id":10,"day":"火","note":"","period":3,"subject":"国語","classIds":["1-1"],"linkGroup":"lg-1779879346295","teacherIds":["T01"]},{"id":11,"day":"火","period":5,"subject":"音楽","classIds":["1-1"],"teacherIds":["T07"]},{"id":12,"day":"火","period":6,"subject":"理科","classIds":["1-1"],"teacherIds":["T05"]},{"id":13,"day":"水","period":1,"subject":"社会","classIds":["1-1"],"teacherIds":["T03"]},{"id":14,"day":"水","period":2,"subject":"国語","classIds":["1-1"],"teacherIds":["T01"]},{"id":15,"day":"水","period":3,"subject":"体育","classIds":["1-1"],"teacherIds":["T41783"]},{"id":16,"day":"水","period":4,"subject":"総合","classIds":["1-1"],"teacherIds":["T03","T05"]},{"id":17,"day":"火","period":1,"subject":"数学","classIds":["1-1"],"teacherIds":["T04"]},{"id":18,"day":"水","note":"","period":6,"subject":"英語","classIds":["1-1"],"teacherIds":["T51994","T64123"]},{"id":20,"day":"木","note":"","period":2,"altWeek":"A","subject":"美術","classIds":["1-1"],"teacherIds":["T37619"]},{"id":21,"day":"木","period":3,"subject":"美術","classIds":["1-1"],"teacherIds":["T37619"]},{"id":24,"day":"木","period":4,"subject":"家庭","classIds":["1-1"],"teacherIds":["T59147"]},{"id":25,"day":"金","period":1,"subject":"社会","classIds":["1-1"],"teacherIds":["T03"]},{"id":26,"day":"金","period":2,"subject":"体育","classIds":["1-1"],"teacherIds":["T41783"]},{"id":27,"day":"金","period":3,"subject":"理科","classIds":["1-1"],"teacherIds":["T05"]},{"id":28,"day":"金","period":4,"subject":"国語","classIds":["1-1"],"teacherIds":["T01"]},{"id":29,"day":"金","period":5,"subject":"数学","classIds":["1-1"],"teacherIds":["T04"]},{"id":30,"day":"金","period":6,"subject":"特別活動","classIds":["1-1"],"teacherIds":["T03","T05"]},{"id":1778043238310,"day":"月","note":"","period":2,"subject":"英語","classIds":["2-1"],"teacherIds":["T51994","T64123"]},{"id":1778043250189,"day":"月","period":4,"subject":"道徳","classIds":["2-1","c1777991594895"],"teacherIds":["T07","T06"]},{"id":1778043255006,"day":"月","note":"","period":5,"subject":"数学","classIds":["2-1"],"linkGroup":"lg-1779879377037","teacherIds":["T04"]},{"id":1778043296669,"day":"火","period":6,"subject":"特別活動","classIds":["2-1"],"teacherIds":["T07","T06"]},{"id":1778043302709,"day":"水","period":1,"subject":"数学","classIds":["2-1"],"teacherIds":["T04"]},{"id":1778043312326,"day":"水","period":2,"subject":"音楽","classIds":["2-1","特支1","c1777991594895"],"teacherIds":["T07"]},{"id":1778043586149,"day":"水","period":3,"subject":"総合","classIds":["2-1","特支1","c1777991594895"],"teacherIds":["T07"]},{"id":1778043588245,"day":"水","period":4,"subject":"総合","classIds":["2-1","特支1"],"_benchDay":"水","teacherIds":["T07"],"_benchPeriod":4},{"id":1778043593269,"day":"火","period":1,"subject":"理科","classIds":["2-1","c1777991594895"],"teacherIds":["T06","T02"]},{"id":1778043595485,"day":"水","period":6,"subject":"国語","classIds":["2-1"],"teacherIds":["T02"]},{"id":1778043600709,"day":"木","period":1,"subject":"国語","classIds":["2-1"],"teacherIds":["T02"]},{"id":1778043603358,"day":"木","period":2,"subject":"家庭","classIds":["2-1","特支1","c1777991594895"],"teacherIds":["T59147"]},{"id":1778043607613,"day":"木","period":3,"subject":"社会","classIds":["2-1"],"teacherIds":["T03"]},{"id":1778043616645,"day":"木","period":5,"subject":"美術","classIds":["2-1","特支1","c1777991594895"],"teacherIds":["T37619"]},{"id":1778043622445,"day":"木","period":4,"subject":"体育","classIds":["2-1","特支1","c1777991594895"],"teacherIds":["T41783"]},{"id":1778043625437,"day":"木","note":"","period":6,"subject":"英語","classIds":["2-1"],"teacherIds":["T51994","T64123"]},{"id":1778043629093,"day":"金","period":1,"subject":"数学","classIds":["2-1"],"teacherIds":["T04"]},{"id":1778043632126,"day":"金","period":2,"subject":"社会","classIds":["2-1"],"teacherIds":["T03"]},{"id":1778043638382,"day":"金","note":"","period":4,"subject":"英語","classIds":["2-1"],"teacherIds":["T51994","T64123"]},{"id":1778043816533,"day":"月","period":1,"subject":"社会","classIds":["2-2"],"teacherIds":["T03"]},{"id":1778043821221,"day":"月","period":2,"subject":"数学","classIds":["2-2"],"teacherIds":["T04"]},{"id":1778043832573,"day":"月","period":4,"subject":"道徳","classIds":["2-2","c1777991605023"],"teacherIds":["T64123","T04"]},{"id":1778043837805,"day":"月","period":5,"subject":"国語","classIds":["2-2"],"teacherIds":["T01"]},{"id":1778043883133,"day":"火","note":"","period":6,"subject":"特別活動","classIds":["2-2"],"teacherIds":["T04","T64123"]},{"id":1778043913117,"day":"水","note":"","period":1,"subject":"英語","classIds":["2-2"],"teacherIds":["T51994","T64123"]},{"id":1778043925229,"day":"水","period":2,"subject":"体育","classIds":["2-2","c1777991582711","c1777991605023"],"teacherIds":["T45259"]},{"id":1778043928781,"day":"水","period":3,"subject":"総合","classIds":["2-2","c1777991582711","c1777991605023"],"teacherIds":["T04","T64123"]},{"id":1778043932149,"day":"水","period":4,"subject":"総合","classIds":["2-2","c1777991582711"],"teacherIds":["T04","T64123"]},{"id":1778043937565,"day":"木","period":4,"subject":"美術","classIds":["2-2","c1777991582711","c1777991605023"],"teacherIds":["T37619"]},{"id":1778043941550,"day":"火","note":"","period":5,"subject":"自立","classIds":["c1778042260582"],"teacherIds":["T06"]},{"id":1778043945405,"day":"水","period":6,"subject":"社会","classIds":["2-2"],"teacherIds":["T03"]},{"id":1778043952749,"day":"木","period":2,"subject":"体育","classIds":["2-2","c1777991582711","c1777991605023"],"teacherIds":["T45259"]},{"id":1778043965533,"day":"木","period":3,"subject":"英語","classIds":["2-2"],"teacherIds":["T64123"]},{"id":1778043968901,"day":"金","period":5,"subject":"理科","classIds":["2-2"],"teacherIds":["T05"]},{"id":1778043999245,"day":"木","period":6,"subject":"数学","classIds":["2-2"],"teacherIds":["T04"]},{"id":1778044008509,"day":"金","period":2,"subject":"数学","classIds":["2-2"],"teacherIds":["T04"]},{"id":1778044013317,"day":"金","period":3,"subject":"音楽","classIds":["2-2","c1777991582711","c1777991605023"],"teacherIds":["T07"]},{"id":1778044017021,"day":"木","period":1,"subject":"社会","classIds":["2-2"],"teacherIds":["T03"]},{"id":1778044026605,"day":"金","period":6,"subject":"国語","classIds":["2-2"],"teacherIds":["T01"]},{"id":1778159467230,"day":"木","period":6,"subject":"国語","classIds":["1-1"],"teacherIds":["T01"]},{"id":1778159505343,"day":"月","period":1,"subject":"国語","classIds":["2-1"],"teacherIds":["T02"]},{"id":1778159535934,"day":"月","period":5,"subject":"国語","classIds":["c1777991605023","c1777991594895"],"teacherIds":["T02"]},{"id":1778159561894,"day":"火","note":"","period":4,"altWeek":"A","subject":"技術","classIds":["2-2"],"teacherIds":["T49453"]},{"id":1778159639686,"day":"水","period":5,"subject":"理科","classIds":["c1777991605023","2-2"],"teacherIds":["T02","T05"]},{"id":1778159730334,"day":"木","note":"","period":5,"altWeek":"B","subject":"家庭","classIds":["2-2"],"teacherIds":["T59147"]},{"id":1778159777582,"day":"木","period":6,"subject":"国語","classIds":["c1777991605023","c1777991594895"],"teacherIds":["T02"]},{"id":1778159784789,"day":"金","period":1,"subject":"自立","classIds":["c1777991605023","c1777991594895"],"teacherIds":["T02"]},{"id":1778159814958,"day":"金","period":4,"subject":"国語","classIds":["c1777991594895"],"teacherIds":["T02"]},{"id":1778159819926,"day":"金","period":5,"subject":"理科","classIds":["c1777991594895","2-1"],"teacherIds":["T02","T06"]},{"id":1778159951902,"day":"月","period":4,"subject":"道徳","classIds":["1-1"],"teacherIds":["T05","T03"]},{"id":1778159997494,"day":"火","note":"","period":3,"subject":"社会","classIds":["c1777991605023","c1777991594895"],"teacherIds":["T03"]},{"id":1778160044175,"day":"水","period":5,"subject":"理科","classIds":["c1777991594895","2-1"],"teacherIds":["T03","T06"]},{"id":1778160206414,"day":"月","note":"","period":3,"subject":"理科","classIds":["2-1"],"teacherIds":["T06"]},{"id":1778160367942,"day":"火","period":5,"subject":"社会","classIds":["2-1"],"teacherIds":["T03"]},{"id":1778160466159,"day":"金","period":4,"subject":"数学","classIds":["c1777991605023"],"teacherIds":["T06"]},{"id":1778386499534,"day":"月","period":1,"subject":"国語","classIds":["特支1","c1777991582711"],"teacherIds":["T07"]},{"id":1778407633219,"day":"水","period":1,"subject":"国語","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T02"]},{"id":1778407672208,"day":"水","period":4,"subject":"総合","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T02"]},{"id":1778407762887,"day":"月","period":1,"subject":"数学","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T41783"]},{"id":1778407784163,"day":"火","period":2,"subject":"数学","classIds":["c1777991594895","c1777991605023"],"linkGroup":"lg-1779952521238","teacherIds":["T41783"]},{"id":1778407795507,"day":"火","period":5,"subject":"英語","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T41783"]},{"id":1778407828684,"day":"水","period":6,"subject":"数学","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T41783"]},{"id":1778407852256,"day":"木","period":1,"subject":"英語","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T41783"]},{"id":1778407935692,"day":"金","period":5,"subject":"理科","classIds":["c1777991605023"],"teacherIds":["T41783"]},{"id":1778407941675,"day":"金","note":"","period":6,"subject":"英語","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T51994","T41783"]},{"id":1778408276531,"day":"木","period":3,"subject":"社会","classIds":["c1777991605023","c1777991594895"],"teacherIds":["T05"]},{"id":1778408336195,"day":"金","period":2,"subject":"社会","classIds":["c1777991605023","c1777991594895"],"teacherIds":["T05"]},{"id":1778408771225,"day":"金","period":4,"subject":"社会","classIds":["2-2"],"teacherIds":["T03"]},{"id":1778408971798,"day":"火","period":4,"subject":"社会","classIds":["c1777991582711"],"teacherIds":["T07"]},{"id":1778585438256,"day":"火","note":"","period":4,"subject":"英語","classIds":["1-1"],"teacherIds":["T51994","T64123"]},{"id":1778585717605,"day":"木","note":"","period":5,"subject":"英語","classIds":["1-1"],"teacherIds":["T51994","T64123"]},{"id":1778586376764,"day":"水","period":5,"subject":"数学","classIds":["1-1"],"teacherIds":["T04"]},{"id":1778838296841,"day":"火","period":2,"subject":"国語","classIds":["2-2"],"teacherIds":["T01"]},{"id":1778838657193,"day":"火","period":1,"subject":"体育","classIds":["2-2","c1777991582711","c1777991605023"],"teacherIds":["T45259"]},{"id":1778838670806,"day":"火","note":"","period":3,"subject":"英語","classIds":["2-2"],"teacherIds":["T51994","T64123"]},{"id":1778911777318,"day":"月","period":2,"subject":"自立","classIds":["特支1","c1777991582711"],"_benchDay":"火","_benchDate":null,"teacherIds":["T45259"],"_benchPeriod":1},{"id":1778913443287,"day":"月","period":3,"subject":"社会","classIds":["特支1","c1777991582711"],"teacherIds":["T07"]},{"id":1778913602955,"day":"月","period":4,"subject":"道徳","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778913759041,"day":"月","period":5,"subject":"数学","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778913794960,"day":"火","period":1,"subject":"国語","classIds":["特支1"],"teacherIds":["T05"]},{"id":1778914029865,"day":"火","period":2,"subject":"英語","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778916386743,"day":"火","note":"","period":3,"subject":"技術","classIds":["特支1","2-1"],"teacherIds":["T49453"]},{"id":1778916422256,"day":"火","period":5,"subject":"理科","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917124148,"day":"火","period":4,"subject":"体育","classIds":["2-1","特支1","c1777991594895"],"teacherIds":["T41783"]},{"id":1778917439212,"day":"火","period":6,"subject":"特別活動","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917458427,"day":"水","period":1,"subject":"英語","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917544559,"day":"水","period":6,"subject":"数学","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917555792,"day":"木","period":1,"subject":"理科","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917577342,"day":"木","note":"","period":3,"subject":"英語","classIds":["特支1","c1777991582711"],"teacherIds":["T45259","T51994"]},{"id":1778917627345,"day":"木","period":6,"subject":"国語","classIds":["特支1","c1777991582711"],"teacherIds":["T07"]},{"id":1778917635140,"day":"金","period":1,"subject":"数学","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917638472,"day":"金","period":2,"subject":"作業","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917657277,"day":"金","period":4,"subject":"国語","classIds":["特支1","c1777991582711"],"teacherIds":["T07"]},{"id":1778917664437,"day":"金","period":5,"subject":"社会","classIds":["特支1","c1777991582711"],"teacherIds":["T07"]},{"id":1778917668148,"day":"金","period":6,"subject":"理科","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917697502,"day":"水","period":5,"subject":"社会","classIds":["特支1","c1777991582711"],"teacherIds":["T07"]},{"id":1778918591346,"day":"木","period":5,"subject":"社会","classIds":["c1777991582711"],"teacherIds":["T07"]},{"id":1778918779171,"day":"火","period":3,"subject":"数学","classIds":["c1777991582711"],"teacherIds":["T04"]},{"id":1778922973069,"day":"月","period":2,"subject":"社会","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T05"]},{"id":1778923308813,"day":"火","period":6,"subject":"特別活動","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T02"]},{"id":1779848649402,"day":"月","note":"","period":1,"subject":"自立","classIds":["c1778042181266"],"linkGroup":"lg-1779848688896","teacherIds":["T06"]},{"id":1779879350317,"day":"火","note":"","period":3,"subject":"自立","classIds":["c1778042181266"],"linkGroup":"lg-1779879346295","teacherIds":["T06"]},{"id":1779879378487,"day":"月","note":"","period":5,"subject":"自立","classIds":["c1778042184836"],"linkGroup":"lg-1779879377037","teacherIds":["T06"]},{"id":1779949921079,"day":"火","period":6,"subject":"自立","classIds":["c1779948886215"],"teacherIds":["T03"]},{"id":1779950009291,"day":"金","period":5,"subject":"自立","classIds":["c1779948886215"],"teacherIds":["T03"]},{"id":1779951731689,"day":"木","period":5,"subject":"理科","classIds":["c1777991605023"],"teacherIds":["T02"]},{"id":1779952214618,"day":"月","period":5,"subject":"自立","classIds":["c1779948886215"],"teacherIds":["T07"]},{"id":1779952435700,"day":"水","period":6,"subject":"自立","classIds":["c1779948886215"],"teacherIds":["T07"]},{"id":1779952507984,"day":"火","note":"","period":2,"subject":"自立","classIds":["c1778042189316"],"linkGroup":"lg-1779952521238","teacherIds":["T06"]},{"id":1779952571050,"day":"金","note":"","period":1,"subject":"自立","classIds":["c1778042260582"],"linkGroup":"lg-1779952715268","teacherIds":["T06"]},{"id":1779952702624,"day":"金","note":"","period":1,"subject":"英語","classIds":["2-2"],"teacherIds":["T64123","T51994"]},{"id":1779953842432,"day":"金","note":"","period":6,"subject":"自立","classIds":["c1778042184836"],"linkGroup":"lg-1779953908588","teacherIds":["T06"]},{"id":1779953901282,"day":"金","period":6,"subject":"国語","classIds":["2-1"],"linkGroup":"lg-1779953908588","teacherIds":["T02"]},{"id":1779953928992,"day":"火","note":"","period":2,"subject":"英語","classIds":["2-1"],"teacherIds":["T51994","T64123"]},{"id":1779954035272,"day":"水","period":5,"subject":"自立","classIds":["c1779948886215"],"teacherIds":["T64123"]},{"id":1779954107973,"day":"金","period":6,"subject":"自立","classIds":["c1779948886215"],"teacherIds":["T64123"]},{"id":1779954173715,"day":"木","period":1,"subject":"数学","classIds":["1-1"],"teacherIds":["T04"]},{"id":1779962308543,"day":"火","note":"","period":4,"altWeek":"B","subject":"理科","classIds":["2-2"],"teacherIds":["T05"]},{"id":1779969645146,"day":"木","note":"","period":5,"altWeek":"A","subject":"理科","classIds":["2-2"],"teacherIds":["T05"]},{"id":1779970652634,"day":"木","note":"","period":2,"altWeek":"B","subject":"音楽","classIds":["1-1"],"teacherIds":["T07"]},{"id":1779971948762,"day":"月","period":3,"subject":"理科","classIds":["2-2"],"teacherIds":["T05"]},{"id":1779972507482,"day":"金","note":"","period":3,"subject":"体育","classIds":["特支1","2-1","c1777991594895"],"teacherIds":["T41783"]},{"id":1779972967722,"day":"火","period":4,"subject":"理科","classIds":["c1777991605023"],"teacherIds":["T02"]},{"id":1779973054722,"day":"月","note":"","period":3,"subject":"理科","classIds":["c1777991605023","c1777991594895"],"teacherIds":["T02"]},{"id":1779973184018,"day":"火","period":5,"subject":"数学","classIds":["2-2"],"teacherIds":["T04"]}],"weeklyPlan":{"1-1":{"体育":3,"国語":4,"学活":1,"家庭":1,"技術":1,"数学":4,"理科":3,"社会":3,"総合":1,"美術":1,"英語":4,"道徳":1,"音楽":1},"1-2":{"体育":3,"国語":4,"学活":1,"家庭":1,"技術":1,"数学":4,"理科":3,"社会":3,"総合":1,"美術":1,"英語":4,"道徳":1,"音楽":1}},"schoolSlots":{"月":[1,2,3,4,5],"木":[1,2,3,4,5,6],"水":[1,2,3,4,5,6],"火":[1,2,3,4,5,6],"金":[1,2,3,4,5,6]},"meetings":[{"id":1778331795616,"day":"金","name":"2学年部会","type":"学年部会","period":2,"teacherIds":["T06","T07","T02"]},{"id":1778331845688,"day":"木","name":"1学年部会","type":"学年部会","period":6,"teacherIds":["T41783","T05","T03"]},{"id":1778331885984,"day":"金","name":"3学年部会","type":"学年部会","period":3,"teacherIds":["T64123","T04","T45259"]},{"id":1778331955696,"day":"火","name":"学年主任会議","type":"その他","period":5,"teacherIds":["T01","T05","T02","T64123"]},{"id":1778332006008,"day":"木","name":"校務運営委員会","type":"校務運営委員会","period":2,"teacherIds":["T01","T41783","T05","T02","T64123"]},{"id":1778407365629,"day":"月","name":"企画会議","type":"その他","period":2,"teacherIds":["T01","T41783"]},{"id":1779954522396,"day":"水","name":"初任者研修","type":"その他","period":3,"teacherIds":["T45259"]},{"id":1779954552130,"day":"水","name":"初任者研修","type":"その他","period":5,"teacherIds":["T45259"]}],"abWeekBase":"2026-04-06"};
+const DEMO_DATA={"schoolName":"みどり野中学校（体験版）","classes":[{"id":"1-1","name":"1年A組"},{"id":"2-1","name":"2年A組"},{"id":"特支1","name":"特支ア2年"},{"id":"c1777991594895","name":"特支イ2年"},{"id":"2-2","name":"3年A組"},{"id":"c1777991582711","name":"特支ア3年"},{"id":"c1777991605023","name":"特支イ3年"},{"id":"c1778042181266","name":"通級1年"},{"id":"c1778042184836","name":"通級2年A"},{"id":"c1778042189316","name":"通級2年B"},{"id":"c1778042260582","name":"通級3年"},{"id":"c1779948886215","name":"支援グループ"}],"teachers":[{"id":"T01","asgn":[{"c":"2-2","n":3,"s":"国語"},{"c":"1-1","n":4,"s":"国語"}],"name":"A"},{"id":"T41783","asgn":[{"c":"1-1","n":3,"s":"体育"},{"c":"2-1","n":3,"s":"体育"},{"c":"c1777991605023","n":1,"s":"理科"},{"c":"c1777991605023","n":3,"s":"英語"},{"c":"c1777991594895","n":3,"s":"英語"},{"c":"c1777991594895","n":3,"s":"数学"},{"c":"c1777991605023","n":3,"s":"数学"}],"name":"B"},{"id":"T05","asgn":[{"c":"1-1","n":3,"s":"理科"},{"c":"c1777991605023","n":3,"s":"社会"},{"c":"特支1","n":1,"s":"国語"},{"c":"1-1","n":1,"s":"道徳"},{"c":"1-1","n":2,"s":"総合"},{"c":"c1777991594895","n":3,"s":"社会"},{"c":"2-2","n":5,"s":"理科"}],"name":"C"},{"id":"T03","asgn":[{"c":"1-1","n":3,"s":"社会"},{"c":"2-1","n":3,"s":"社会"},{"c":"2-2","n":4,"s":"社会"},{"c":"c1777991594895","n":1,"s":"理科"},{"c":"c1777991605023","n":1,"s":"社会"},{"c":"1-1","n":1,"s":"特別活動"},{"c":"1-1","n":1,"s":"道徳"},{"c":"1-1","n":2,"s":"総合"},{"c":"c1779948886215","n":2,"s":"自立"}],"name":"D"},{"id":"T02","asgn":[{"c":"2-1","n":4,"s":"国語"},{"c":"c1777991594895","n":4,"s":"国語"},{"c":"c1777991594895","n":3,"s":"理科"},{"c":"c1777991594895","n":1,"s":"自立"},{"c":"c1777991605023","n":1,"s":"自立"},{"c":"c1777991594895","n":1,"s":"特別活動"},{"c":"c1777991605023","n":1,"s":"特別活動"},{"c":"c1777991594895","n":1,"s":"総合"},{"c":"c1777991605023","n":1,"s":"総合"},{"c":"c1777991605023","n":3,"s":"国語"},{"c":"c1777991605023","n":4,"s":"理科"}],"name":"E"},{"id":"T07","asgn":[{"c":"1-1","n":2,"s":"音楽"},{"c":"2-1","n":1,"s":"音楽"},{"c":"2-2","n":1,"s":"音楽"},{"c":"c1777991582711","n":3,"s":"国語"},{"c":"特支1","n":3,"s":"国語"},{"c":"2-1","n":1,"s":"特別活動"},{"c":"2-1","n":1,"s":"道徳"},{"c":"2-1","n":2,"s":"総合"},{"c":"特支1","n":3,"s":"社会"},{"c":"c1777991582711","n":5,"s":"社会"},{"c":"c1779948886215","n":2,"s":"自立"}],"name":"F"},{"id":"T06","asgn":[{"c":"2-1","n":4,"s":"理科"},{"c":"c1777991605023","n":1,"s":"数学"},{"c":"2-1","n":1,"s":"道徳"},{"c":"c1778042181266","n":2,"s":"自立"},{"c":"c1778042189316","n":1,"s":"自立"},{"c":"c1778042260582","n":2,"s":"自立"},{"c":"c1778042184836","n":2,"s":"自立"}],"name":"G","unavailableSlots":["木-1","木-2","木-3","木-4","木-5","木-6","水-1","水-2","水-3","水-4"]},{"id":"T64123","asgn":[{"c":"1-1","n":4,"s":"英語"},{"c":"2-1","n":4,"s":"英語"},{"c":"2-2","n":4,"s":"英語"},{"c":"2-2","n":1,"s":"道徳"},{"c":"2-2","n":2,"s":"総合"},{"c":"c1779948886215","n":2,"s":"自立"}],"name":"H"},{"id":"T04","asgn":[{"c":"1-1","n":4,"s":"数学"},{"c":"2-1","n":3,"s":"数学"},{"c":"2-2","n":4,"s":"数学"},{"c":"c1777991582711","n":1,"s":"数学"},{"c":"2-2","n":1,"s":"特別活動"},{"c":"2-2","n":1,"s":"道徳"},{"c":"2-2","n":2,"s":"総合"}],"name":"I"},{"id":"T45259","asgn":[{"c":"2-2","n":3,"s":"体育"},{"c":"特支1","n":1,"s":"特別活動"},{"c":"c1777991582711","n":1,"s":"特別活動"},{"c":"特支1","n":1,"s":"自立"},{"c":"c1777991582711","n":1,"s":"自立"},{"c":"特支1","n":1,"s":"作業"},{"c":"c1777991582711","n":1,"s":"作業"},{"c":"c1777991582711","n":3,"s":"英語"},{"c":"特支1","n":3,"s":"英語"},{"c":"特支1","n":3,"s":"理科"},{"c":"c1777991582711","n":3,"s":"理科"},{"c":"特支1","n":3,"s":"数学"},{"c":"c1777991582711","n":3,"s":"数学"},{"c":"特支1","n":1,"s":"道徳"},{"c":"c1777991582711","n":1,"s":"道徳"}],"name":"J"},{"id":"T49453","asgn":[{"c":"1-1","n":1,"s":"技術"},{"c":"2-1","n":1,"s":"技術"},{"c":"2-2","n":1,"s":"技術"}],"name":"K","unavailableSlots":["月-1","月-2","月-3","月-4","月-5","月-6","火-1","火-5","火-6","水-1","水-2","水-3","水-4","水-5","水-6","木-1","木-2","木-3","木-4","木-5","木-6","金-1","金-2","金-3","金-4","金-5","金-6"]},{"id":"T37619","asgn":[{"c":"1-1","n":2,"s":"美術"},{"c":"2-1","n":1,"s":"美術"},{"c":"2-2","n":1,"s":"美術"}],"name":"L","unavailableSlots":["月-1","月-2","月-3","月-4","月-5","月-6","火-1","火-2","火-3","火-4","火-5","火-6","水-1","水-2","水-3","水-4","水-5","水-6","金-1","金-2","金-3","金-4","金-5","金-6"]},{"id":"T59147","asgn":[{"c":"1-1","n":1,"s":"家庭"},{"c":"2-1","n":1,"s":"家庭"},{"c":"2-2","n":1,"s":"家庭"}],"name":"M","unavailableSlots":["月-1","月-2","月-3","月-4","月-5","月-6","火-1","火-2","火-3","火-4","火-5","火-6","水-1","水-2","水-3","水-4","水-5","水-6","金-1","金-2","金-3","金-4","金-5","金-6"]},{"id":"T51994","asgn":[{"c":"1-1","n":4,"s":"英語"},{"c":"2-1","n":4,"s":"英語"},{"c":"2-2","n":3,"s":"英語"},{"c":"特支1","n":1,"s":"英語"},{"c":"c1777991582711","n":1,"s":"英語"},{"c":"c1777991594895","n":1,"s":"英語"},{"c":"c1777991605023","n":1,"s":"英語"}],"name":"ALT"}],"subjects":["国語","社会","数学","理科","英語","音楽","美術","体育","技術","家庭","道徳","総合","特別活動","自立","作業"],"base":[{"id":1,"day":"月","period":1,"subject":"英語","classIds":["1-1"],"linkGroup":"lg-1779848688896","teacherIds":["T51994","T64123"]},{"id":2,"day":"月","period":2,"subject":"社会","classIds":["1-1"],"teacherIds":["T03"]},{"id":3,"day":"月","period":3,"subject":"理科","classIds":["2-2"],"teacherIds":["T05"]},{"id":5,"day":"月","period":5,"subject":"理科","classIds":["1-1"],"teacherIds":["T05"]},{"id":8,"day":"火","period":2,"subject":"社会","classIds":["c1777991605023"],"teacherIds":["T03"]},{"id":10,"day":"火","period":3,"subject":"国語","classIds":["1-1"],"linkGroup":"lg-1779879346295","teacherIds":["T01"]},{"id":11,"day":"火","period":5,"subject":"音楽","classIds":["1-1"],"teacherIds":["T07"]},{"id":13,"day":"水","period":1,"subject":"英語","classIds":["2-2"],"teacherIds":["T64123","T51994"]},{"id":14,"day":"水","period":2,"subject":"国語","classIds":["1-1"],"teacherIds":["T01"]},{"id":15,"day":"水","period":3,"subject":"体育","classIds":["1-1"],"teacherIds":["T41783"]},{"id":16,"day":"水","period":4,"subject":"総合","classIds":["1-1"],"teacherIds":["T03","T05"]},{"id":17,"day":"火","period":1,"subject":"数学","classIds":["1-1"],"teacherIds":["T04"]},{"id":20,"day":"木","period":2,"altWeek":"A","subject":"美術","classIds":["1-1"],"teacherIds":["T37619"]},{"id":21,"day":"木","period":3,"subject":"美術","classIds":["1-1"],"teacherIds":["T37619"]},{"id":24,"day":"木","period":4,"subject":"家庭","classIds":["1-1"],"teacherIds":["T59147"]},{"id":25,"day":"金","period":1,"subject":"社会","classIds":["1-1"],"teacherIds":["T03"]},{"id":26,"day":"金","period":2,"subject":"体育","classIds":["1-1"],"teacherIds":["T41783"]},{"id":27,"day":"金","period":3,"subject":"理科","classIds":["1-1"],"teacherIds":["T05"]},{"id":28,"day":"金","period":4,"subject":"国語","classIds":["1-1"],"teacherIds":["T01"]},{"id":29,"day":"金","period":5,"subject":"数学","classIds":["1-1"],"teacherIds":["T04"]},{"id":1778043238310,"day":"月","period":3,"subject":"英語","classIds":["2-1"],"teacherIds":["T51994","T64123"]},{"id":1778043250189,"day":"月","period":4,"subject":"道徳","classIds":["2-1","c1777991594895"],"teacherIds":["T06","T07"]},{"id":1778043255006,"day":"月","period":5,"subject":"数学","classIds":["2-1"],"linkGroup":"lg-1793530394122","teacherIds":["T04"]},{"id":1778043296669,"day":"火","period":6,"subject":"特別活動","classIds":["2-1"],"teacherIds":["T07","T06"]},{"id":1778043312326,"day":"水","period":2,"subject":"音楽","classIds":["2-1","特支1","c1777991594895"],"teacherIds":["T07"]},{"id":1778043586149,"day":"水","period":3,"subject":"総合","classIds":["2-1","特支1","c1777991594895"],"teacherIds":["T07"]},{"id":1778043588245,"day":"水","period":4,"subject":"総合","classIds":["2-1","特支1"],"teacherIds":["T07"]},{"id":1778043600709,"day":"木","period":1,"subject":"国語","classIds":["2-1"],"teacherIds":["T02"]},{"id":1778043603358,"day":"木","period":2,"subject":"家庭","classIds":["2-1","特支1","c1777991594895"],"teacherIds":["T59147"]},{"id":1778043607613,"day":"木","period":3,"subject":"社会","classIds":["2-1"],"teacherIds":["T03"]},{"id":1778043616645,"day":"木","period":5,"subject":"美術","classIds":["2-1","特支1","c1777991594895"],"teacherIds":["T37619"]},{"id":1778043622445,"day":"木","period":4,"subject":"体育","classIds":["2-1","特支1","c1777991594895"],"teacherIds":["T41783"]},{"id":1778043625437,"day":"木","period":6,"subject":"英語","classIds":["2-1"],"teacherIds":["T51994","T64123"]},{"id":1778043629093,"day":"金","period":1,"subject":"数学","classIds":["2-1"],"teacherIds":["T04"]},{"id":1778043632126,"day":"金","period":2,"subject":"社会","classIds":["2-1"],"teacherIds":["T03"]},{"id":1778043816533,"day":"月","period":1,"subject":"社会","classIds":["2-2"],"teacherIds":["T03"]},{"id":1778043821221,"day":"月","period":2,"subject":"数学","classIds":["2-2"],"teacherIds":["T04"]},{"id":1778043832573,"day":"月","period":4,"subject":"道徳","classIds":["2-2","c1777991605023"],"teacherIds":["T64123","T04"]},{"id":1778043837805,"day":"月","period":5,"subject":"国語","classIds":["2-2"],"teacherIds":["T01"]},{"id":1778043883133,"day":"火","period":6,"subject":"特別活動","classIds":["2-2"],"teacherIds":["T04","T64123"]},{"id":1778043925229,"day":"水","period":2,"subject":"体育","classIds":["2-2","c1777991582711","c1777991605023"],"teacherIds":["T45259"]},{"id":1778043928781,"day":"水","period":3,"subject":"総合","classIds":["2-2","c1777991582711","c1777991605023"],"teacherIds":["T04","T64123"]},{"id":1778043932149,"day":"水","period":4,"subject":"総合","classIds":["2-2","c1777991582711"],"teacherIds":["T04","T64123"]},{"id":1778043937565,"day":"木","period":4,"subject":"美術","classIds":["2-2","c1777991582711","c1777991605023"],"teacherIds":["T37619"]},{"id":1778043941550,"day":"火","period":5,"subject":"自立","classIds":["c1778042260582"],"linkGroup":"lg-1793530350403","teacherIds":["T06"]},{"id":1778043945405,"day":"水","period":6,"subject":"社会","classIds":["2-2"],"teacherIds":["T03"]},{"id":1778043952749,"day":"木","period":2,"subject":"体育","classIds":["2-2","c1777991582711","c1777991605023"],"teacherIds":["T45259"]},{"id":1778043965533,"day":"木","period":3,"subject":"英語","classIds":["2-2"],"teacherIds":["T64123","T04"]},{"id":1778043968901,"day":"金","period":4,"subject":"英語","classIds":["2-1"],"teacherIds":["T64123","T51994"]},{"id":1778043999245,"day":"木","period":6,"subject":"数学","classIds":["2-2"],"teacherIds":["T04"]},{"id":1778044008509,"day":"金","period":2,"subject":"数学","classIds":["2-2"],"teacherIds":["T04"]},{"id":1778044013317,"day":"金","period":3,"subject":"音楽","classIds":["2-2","c1777991582711","c1777991605023"],"teacherIds":["T07"]},{"id":1778044017021,"day":"木","period":1,"subject":"社会","classIds":["2-2"],"teacherIds":["T03"]},{"id":1778044026605,"day":"金","period":6,"subject":"国語","classIds":["2-2"],"teacherIds":["T01"]},{"id":1778159467230,"day":"木","period":6,"subject":"国語","classIds":["1-1"],"teacherIds":["T01"]},{"id":1778159505343,"day":"月","period":1,"subject":"国語","classIds":["2-1"],"teacherIds":["T02"]},{"id":1778159535934,"day":"月","period":5,"subject":"国語","classIds":["c1777991605023","c1777991594895"],"teacherIds":["T02"]},{"id":1778159639686,"day":"水","period":5,"subject":"数学","classIds":["1-1"],"teacherIds":["T04"]},{"id":1778159777582,"day":"木","period":6,"subject":"国語","classIds":["c1777991605023","c1777991594895"],"teacherIds":["T02"]},{"id":1778159784789,"day":"金","period":1,"subject":"自立","classIds":["c1777991605023","c1777991594895"],"teacherIds":["T02"]},{"id":1778159814958,"day":"金","period":4,"subject":"国語","classIds":["c1777991594895"],"teacherIds":["T02"]},{"id":1778159951902,"day":"月","period":4,"subject":"道徳","classIds":["1-1"],"teacherIds":["T05","T03"]},{"id":1778160367942,"day":"火","period":5,"subject":"社会","classIds":["2-1"],"teacherIds":["T03"]},{"id":1778160466159,"day":"金","period":5,"subject":"理科","classIds":["2-1"],"teacherIds":["T06"]},{"id":1778386499534,"day":"月","period":1,"subject":"国語","classIds":["特支1","c1777991582711"],"teacherIds":["T07"]},{"id":1778407633219,"day":"水","period":1,"subject":"国語","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T02"]},{"id":1778407672208,"day":"水","period":4,"subject":"総合","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T02"]},{"id":1778407762887,"day":"月","period":1,"subject":"数学","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T41783"]},{"id":1778407784163,"day":"火","period":2,"subject":"理科","classIds":["c1777991594895"],"teacherIds":["T02"]},{"id":1778407795507,"day":"火","period":5,"subject":"英語","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T41783"]},{"id":1778407935692,"day":"金","period":4,"subject":"理科","classIds":["c1777991605023"],"teacherIds":["T06"]},{"id":1778407941675,"day":"金","period":6,"subject":"英語","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T41783"]},{"id":1778408276531,"day":"木","period":3,"subject":"社会","classIds":["c1777991605023","c1777991594895"],"teacherIds":["T05"]},{"id":1778408336195,"day":"金","period":2,"subject":"社会","classIds":["c1777991605023","c1777991594895"],"teacherIds":["T05"]},{"id":1778408771225,"day":"金","period":5,"subject":"社会","classIds":["2-2"],"teacherIds":["T03"]},{"id":1778408971798,"day":"火","period":4,"subject":"社会","classIds":["c1777991582711"],"teacherIds":["T07"]},{"id":1778585438256,"day":"火","period":4,"altWeek":"A","subject":"技術","classIds":["2-2"],"teacherIds":["T49453"]},{"id":1778585717605,"day":"木","period":5,"altWeek":"B","subject":"家庭","classIds":["2-2"],"teacherIds":["T59147"]},{"id":1778586376764,"day":"水","period":5,"subject":"理科","classIds":["c1777991605023"],"teacherIds":["T03"]},{"id":1778838296841,"day":"火","period":1,"subject":"国語","classIds":["2-2"],"teacherIds":["T01"]},{"id":1778838670806,"day":"火","period":2,"subject":"英語","classIds":["2-2"],"teacherIds":["T51994","T64123"]},{"id":1778911777318,"day":"月","period":2,"subject":"自立","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778913443287,"day":"月","period":3,"subject":"社会","classIds":["特支1","c1777991582711"],"teacherIds":["T07"]},{"id":1778913602955,"day":"月","period":4,"subject":"道徳","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778913759041,"day":"月","period":5,"subject":"数学","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778914029865,"day":"火","period":1,"subject":"英語","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778916386743,"day":"火","period":3,"subject":"技術","classIds":["c1777991594895","2-1","特支1"],"teacherIds":["T49453"]},{"id":1778916422256,"day":"火","period":5,"subject":"理科","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917124148,"day":"火","period":4,"subject":"体育","classIds":["2-1","特支1","c1777991594895"],"teacherIds":["T41783"]},{"id":1778917439212,"day":"火","period":6,"subject":"特別活動","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917458427,"day":"水","period":1,"subject":"英語","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917544559,"day":"水","period":6,"subject":"数学","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917555792,"day":"木","period":1,"subject":"理科","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917577342,"day":"木","period":3,"subject":"英語","classIds":["特支1","c1777991582711"],"teacherIds":["T45259","T51994"]},{"id":1778917627345,"day":"木","period":6,"subject":"国語","classIds":["特支1","c1777991582711"],"teacherIds":["T07"]},{"id":1778917635140,"day":"金","period":1,"subject":"数学","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917638472,"day":"金","period":2,"subject":"作業","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917657277,"day":"金","period":4,"subject":"国語","classIds":["特支1","c1777991582711"],"teacherIds":["T07"]},{"id":1778917664437,"day":"金","period":5,"subject":"社会","classIds":["特支1","c1777991582711"],"teacherIds":["T07"]},{"id":1778917668148,"day":"金","period":6,"subject":"理科","classIds":["特支1","c1777991582711"],"teacherIds":["T45259"]},{"id":1778917697502,"day":"水","period":5,"subject":"社会","classIds":["特支1","c1777991582711"],"teacherIds":["T07"]},{"id":1778918591346,"day":"木","period":5,"subject":"社会","classIds":["c1777991582711"],"teacherIds":["T07"]},{"id":1778918779171,"day":"火","period":2,"subject":"数学","classIds":["c1777991582711"],"teacherIds":["T04"]},{"id":1778923308813,"day":"火","period":6,"subject":"特別活動","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T02"]},{"id":1779848649402,"day":"月","period":1,"subject":"自立","classIds":["c1778042181266"],"linkGroup":"lg-1779848688896","teacherIds":["T06"]},{"id":1779879350317,"day":"火","period":3,"subject":"自立","classIds":["c1778042181266"],"linkGroup":"lg-1779879346295","teacherIds":["T06"]},{"id":1779879378487,"day":"火","period":1,"subject":"自立","classIds":["c1778042184836"],"linkGroup":"lg-1793530410477","teacherIds":["T06"]},{"id":1779949921079,"day":"火","period":6,"subject":"自立","classIds":["c1779948886215"],"teacherIds":["T01"]},{"id":1779950009291,"day":"金","period":5,"subject":"自立","classIds":["c1779948886215"],"teacherIds":["T64123"]},{"id":1779951731689,"day":"木","period":5,"subject":"理科","classIds":["c1777991605023"],"teacherIds":["T02"]},{"id":1779952214618,"day":"月","period":5,"subject":"自立","classIds":["c1779948886215"],"teacherIds":["T07"]},{"id":1779952435700,"day":"水","period":6,"subject":"自立","classIds":["c1779948886215"],"teacherIds":["T07"]},{"id":1779952507984,"day":"月","period":5,"subject":"自立","classIds":["c1778042189316"],"linkGroup":"lg-1793530394122","teacherIds":["T06"]},{"id":1779952571050,"day":"金","period":1,"subject":"自立","classIds":["c1778042260582"],"linkGroup":"lg-1779952715268","teacherIds":["T06"]},{"id":1779952702624,"day":"金","period":1,"subject":"英語","classIds":["2-2"],"teacherIds":["T64123","T51994"]},{"id":1779953842432,"day":"水","period":5,"subject":"自立","classIds":["c1778042184836"],"linkGroup":"lg-1793530433464","teacherIds":["T06"]},{"id":1779954035272,"day":"水","period":5,"subject":"自立","classIds":["c1779948886215"],"teacherIds":["T64123"]},{"id":1779954107973,"day":"金","period":6,"subject":"自立","classIds":["c1779948886215"],"teacherIds":["T03"]},{"id":1779954173715,"day":"木","period":1,"subject":"英語","classIds":["c1777991605023","c1777991594895"],"teacherIds":["T41783","T51994"]},{"id":1779962308543,"day":"火","period":4,"altWeek":"B","subject":"理科","classIds":["2-2"],"teacherIds":["T05"]},{"id":1779969645146,"day":"木","period":5,"altWeek":"A","subject":"理科","classIds":["2-2"],"teacherIds":["T05"]},{"id":1779970652634,"day":"木","period":2,"altWeek":"B","subject":"音楽","classIds":["1-1"],"teacherIds":["T07"]},{"id":1779972507482,"day":"金","period":3,"subject":"体育","classIds":["特支1","2-1","c1777991594895"],"teacherIds":["T41783"]},{"id":1779972967722,"day":"火","period":4,"subject":"理科","classIds":["c1777991605023"],"teacherIds":["T02"]},{"id":1779973054722,"day":"月","period":3,"subject":"社会","classIds":["c1777991594895"],"teacherIds":["T02"]},{"id":1779973184018,"day":"火","period":5,"subject":"数学","classIds":["2-2"],"linkGroup":"lg-1793530350403","teacherIds":["T04"]},{"id":1792939140966,"day":"水","period":6,"subject":"理科","classIds":["1-1"],"teacherIds":["T05"]},{"id":1792939195317,"day":"金","period":6,"subject":"英語","classIds":["1-1"],"teacherIds":["T51994","T05","T64123"]},{"id":1792939211637,"day":"火","period":6,"subject":"特別活動","classIds":["1-1"],"teacherIds":["T03","T05"]},{"id":1792939284098,"day":"月","period":2,"subject":"理科","classIds":["2-1"],"teacherIds":["T06"]},{"id":1792939310225,"day":"火","period":1,"subject":"英語","classIds":["2-1"],"linkGroup":"lg-1793530410477","teacherIds":["T51994","T64123","T07"]},{"id":1792939343556,"day":"水","period":5,"subject":"国語","classIds":["2-1"],"linkGroup":"lg-1793530433464","teacherIds":["T02"]},{"id":1792939552768,"day":"月","period":2,"subject":"社会","classIds":["c1777991605023"],"teacherIds":["T05"]},{"id":1792939778919,"day":"水","period":5,"subject":"数学","classIds":["c1777991594895"],"teacherIds":["T41783"]},{"id":1792939853612,"day":"水","period":6,"subject":"理科","classIds":["c1777991594895"],"teacherIds":["T02"]},{"id":1792940018116,"day":"火","period":2,"subject":"理科","classIds":["2-1"],"teacherIds":["T06"]},{"id":1792940040515,"day":"水","period":6,"subject":"理科","classIds":["2-1"],"teacherIds":["T06"]},{"id":1792940262424,"day":"火","period":3,"subject":"体育","classIds":["c1777991582711","2-2","c1777991605023"],"teacherIds":["T45259"]},{"id":1792940352064,"day":"火","period":2,"subject":"国語","classIds":["特支1"],"teacherIds":["T05"]},{"id":1792940591665,"day":"木","period":5,"subject":"自立","classIds":["c1779948886215"],"teacherIds":["T03"]},{"id":1792940802019,"day":"水","period":6,"subject":"数学","classIds":["c1777991605023"],"teacherIds":["T41783"]},{"id":1792941268588,"day":"水","period":1,"subject":"社会","classIds":["1-1"],"teacherIds":["T03"]},{"id":1792941366637,"day":"月","period":2,"subject":"理科","classIds":["c1777991594895"],"teacherIds":["T02"]},{"id":1793005168434,"day":"火","period":2,"subject":"技術","classIds":["1-1"],"teacherIds":["T49453"]},{"id":1793005487865,"day":"火","period":4,"subject":"英語","classIds":["1-1"],"teacherIds":["T64123","T51994"]},{"id":1793005672944,"day":"木","period":5,"subject":"英語","classIds":["1-1"],"teacherIds":["T64123","T51994"]},{"id":1793005827604,"day":"月","period":3,"subject":"体育","classIds":["1-1"],"teacherIds":["T41783"]},{"id":1793005850268,"day":"木","period":1,"subject":"数学","classIds":["1-1"],"teacherIds":["T04"]},{"id":1793005879201,"day":"水","period":1,"subject":"数学","classIds":["2-1"],"teacherIds":["T04"]},{"id":1793005991939,"day":"金","period":5,"subject":"理科","classIds":["c1777991594895"],"teacherIds":["T02"]},{"id":1793006025908,"day":"水","period":5,"subject":"理科","classIds":["2-2"],"teacherIds":["T05"]},{"id":1793006043769,"day":"金","period":4,"subject":"理科","classIds":["2-2"],"teacherIds":["T05"]},{"id":1793006081309,"day":"月","period":3,"subject":"理科","classIds":["c1777991605023"],"teacherIds":["T01"]},{"id":1793006118510,"day":"火","period":1,"subject":"数学","classIds":["c1777991594895","c1777991605023"],"teacherIds":["T41783"]},{"id":1793006173428,"day":"金","period":5,"subject":"数学","classIds":["c1777991605023"],"teacherIds":["T41783"]},{"id":1793530002668,"day":"金","period":6,"subject":"国語","classIds":["2-1"],"teacherIds":["T02"]}],"weeklyPlan":{"1-1":{"体育":3,"国語":4,"学活":1,"家庭":1,"技術":1,"数学":4,"理科":3,"社会":3,"総合":1,"美術":1,"英語":4,"道徳":1,"音楽":1},"1-2":{"体育":3,"国語":4,"学活":1,"家庭":1,"技術":1,"数学":4,"理科":3,"社会":3,"総合":1,"美術":1,"英語":4,"道徳":1,"音楽":1}},"schoolSlots":{"月":[1,2,3,4,5],"木":[1,2,3,4,5,6],"水":[1,2,3,4,5,6],"火":[1,2,3,4,5,6],"金":[1,2,3,4,5,6]},"meetings":[{"id":1778331795616,"day":"金","name":"2学年部会","type":"学年部会","period":2,"teacherIds":["T06","T07","T02"]},{"id":1778331845688,"day":"木","name":"1学年部会","type":"学年部会","period":6,"teacherIds":["T41783","T05","T03"]},{"id":1778331885984,"day":"金","name":"3学年部会","type":"学年部会","period":3,"teacherIds":["T64123","T04","T45259"]},{"id":1778331955696,"day":"火","name":"学年主任会議","type":"その他","period":5,"teacherIds":["T01","T05","T02","T64123"]},{"id":1778332006008,"day":"木","name":"校務運営委員会","type":"校務運営委員会","period":2,"teacherIds":["T01","T41783","T05","T02","T64123"]},{"id":1778407365629,"day":"月","name":"企画会議","type":"その他","period":2,"teacherIds":["T01","T41783"]},{"id":1779954522396,"day":"水","name":"初任者研修","type":"その他","period":3,"teacherIds":["T45259"]},{"id":1779954552130,"day":"水","name":"初任者研修","type":"その他","period":5,"teacherIds":["T45259"]}],"abWeekBase":"2026-04-06"};
 
 const TH={padding:"6px 8px",border:"1px solid #CBD5E1",background:"#F1F5F9",fontWeight:700,textAlign:"center",fontSize:12,whiteSpace:"pre",color:"#334155"};
 const PTH={...TH,background:"#1E3A5F",color:"white",minWidth:40,whiteSpace:"nowrap"};
@@ -592,17 +660,23 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   const[selCls,setSelCls]=useState("1-1");
   const[selTch,setSelTch]=useState("T01");
   const[selDi,setSelDi]=useState(0);
+  // 【v8_7_73】授業者一覧を「1週間まとめて」見せるか（先生が縦、曜日×時限が横）。画面が広いときは最初からこの形にする
+  const[dayWeek,setDayWeek]=useState(()=>{try{return window.innerWidth>=2300;}catch(_){return false;}});
   const[modal,setModal]=useState(null);
   const[setupOpen,setSetupOpen]=useState(false);
   const[hov,setHov]=useState(null);
   const[blockPicker,setBlockPicker]=useState(null);
   const[dragVisual,setDragVisual]=useState(null);
   const[hoverHk,setHoverHk]=useState(null);
+  const[tripListPos,setTripListPos]=useState(null); // 【v8_7_55】「出張で動かす授業」の一覧を開いているか（開く位置 {left,top}）
   // 【v8_7_44】赤（落とす先で重なる）のセルに0.3秒止めたら、重複解消パネルで解けるか（重なる授業をどかせるか）を調べる。
   //   結果は {hk:{ok,cost}}。ドラッグのたびに空にする。全部のセルを先に調べると重いので、止めたセルだけ。
   const[fixMap,setFixMap]=useState({});
   const fixMapRef=useRef({});
   const fixTimerRef=useRef(null);
+  const fixCheckRef=useRef(null);     // 【v8_7_77】1マスぶん「どかして解消できるか」を調べる関数（止めたとき・裏での自動調べの両方から呼ぶ）
+  const fixScanRef=useRef(0);         // 【v8_7_77】裏での自動調べの通し番号（つかみ直し・表示の切り替えで、前の調べをやめるため）
+  const[fixScanBusy,setFixScanBusy]=useState(false); // 【v8_7_77】裏で調べている最中か（下の帯に「調べ中」と出す）
   const panelFixRef=useRef(null);     // 調べる関数（下で毎回入れ直す。ドラッグ処理の useEffect([]) からも最新を呼べるように）
   const dragAnalysisRef=useRef(null); // ドラッグ処理から最新の dragAnalysis を読むため
   const[conflictPulseHks,setConflictPulseHks]=useState(new Set()); // パルス表示する重複相手hk
@@ -639,6 +713,10 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         slotHoverTimerRef.current=setTimeout(()=>{focusSlotViewRef.current&&focusSlotViewRef.current(slot,en);pulse([specOf(slot,en,kind)]);},300);
       },
       leave:(restore)=>{clearTimeout(slotHoverTimerRef.current);pulse(restore||null);try{document.body.removeAttribute("data-slot-pulse");}catch(_){}},
+      // 【v8_7_70】案の中の駒の行に乗せたとき：少し止めると、その駒が見える画面（その先生・学級・日）へ切り替える。点滅はさせず、矢印も薄くしない
+      show:(slot,en)=>{clearTimeout(slotHoverTimerRef.current);if(!slot)return;
+        slotHoverTimerRef.current=setTimeout(()=>{focusSlotViewRef.current&&focusSlotViewRef.current(slot,en);},80);}, // 【v8_7_74】0.3秒 → 0.08秒（すぐ切り替わる。通りすぎただけでは切り替わらない程度の間）
+      unshow:()=>{clearTimeout(slotHoverTimerRef.current);},
       click:(slot,en,kind)=>{
         clearTimeout(slotHoverTimerRef.current);if(!slot)return;
         try{document.body.setAttribute("data-slot-pulse","1");}catch(_){}
@@ -1028,6 +1106,13 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   saveRef.current={base,changes,teachers,schoolName,adminEmails,classes,subjects,weeklyPlan,schoolSlots,dayPatterns,periodDefs,activePeriodId,savedPeriodBases,savedPeriodTeacherAsgns,meetings,teacherDateOverrides,abWeekBase};
 
 
+  // 【v8_7_88】氏名の鍵。nameLock：'nokey'|'badkey'（鍵がない・ちがう → 保存を止めて、鍵を入れてもらう）。
+  //   nameKeyNew：この画面で初めて鍵を作った（控えるよう知らせる）。nameRawRef：鍵を入れ直したときに読み直す、元のデータ
+  const[nameLock,setNameLock]=useState(null);
+  const[nameKeyNew,setNameKeyNew]=useState(false);
+  const[nameKeyOpen,setNameKeyOpen]=useState(false); // 鍵を入れる画面を出すか
+  const nameRawRef=useRef(null);
+
   useEffect(()=>{
     if(isDemo){setDbLoaded(true);return;} // 体験版: DB読み込みせずコード内のサンプルデータを使用
     (async()=>{
@@ -1048,7 +1133,28 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           rows=await res.json();
           if(Array.isArray(rows)&&rows[0]?.updated_at)lastSavedAtRef.current=rows[0].updated_at; // 【v8_7_48】読み込んだ時点の版
         }
-        const d=rows[0]?.data||{};
+        // 【v8_7_88】氏名の鍵：閲覧 URL は # のうしろの鍵、管理者はこのブラウザに覚えた鍵で、氏名にもどす
+        const raw=rows[0]?.data||{};
+        let key;
+        if(usePublished){
+          key=nameKeyFromHash(window.location.hash);
+        }else{
+          const hk=nameKeyFromHash(window.location.hash);
+          if(hk){saveNameKey(hk);try{window.history.replaceState(null,'',window.location.pathname+window.location.search);}catch(_){}}
+          key=loadNameKey();
+        }
+        const{data:d,state:nameState}=await unsealData(raw,key);
+        if(!usePublished){
+          nameRawRef.current=raw;
+          if(nameState==='ok'){NAME_VAULT.key=key;}
+          else if(nameState==='plain'){
+            // 鍵のかかっていない古いデータ：管理者なら鍵を作る（次の保存から氏名に鍵がかかる）
+            if(!key&&isAdmin){key=newNameKey();saveNameKey(key);setNameKeyNew(true);}
+            NAME_VAULT.key=key;
+          }else{NAME_VAULT.locked=true;setNameLock(nameState);if(isAdmin)setNameKeyOpen(true);}
+        }else if(nameState==='nokey'||nameState==='badkey'){
+          setNameLock(nameState);
+        }
         if(usePublished&&rows[0]?.published_at) setPublishedAt(rows[0].published_at);
         if(d.base?.length)      setBase(d.base);
         if(d.changes?.length)   setChanges(d.changes);
@@ -1075,6 +1181,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   useEffect(()=>{
     if(!dbLoaded)return;
     if(saveConflict)return; // 【v8_7_48】競合を見つけたあとは、再読み込みするまで保存しない
+    if(nameLock)return; // 【v8_7_88】氏名の鍵がないあいだは保存しない（氏名が ID のまま上書きされるのを防ぐ）
     setSaving(true);
     const t=setTimeout(()=>{
       // 【v8_7_48】前の保存が終わってから送る（版の比べ間違いを防ぐ）
@@ -1085,7 +1192,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           const res=await sbFetch(`/rest/v1/timetable_data?id=eq.main${guard}`,{
             method:'PATCH',
             headers:{'Prefer':'return=representation'},
-            body:JSON.stringify({data:saveRef.current,updated_at:new Date().toISOString()}),
+            body:JSON.stringify({data:await sealForSave(saveRef.current),updated_at:new Date().toISOString()}),
           });
           const rows=await res.json().catch(()=>null);
           if(Array.isArray(rows)&&rows[0]?.updated_at){
@@ -1107,7 +1214,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       });
     },1000);
     return()=>clearTimeout(t);
-  },[base,changes,teachers,schoolName,adminEmails,classes,subjects,weeklyPlan,schoolSlots,dayPatterns,periodDefs,activePeriodId,savedPeriodBases,meetings,teacherDateOverrides,abWeekBase,dbLoaded,saveConflict]);
+  },[base,changes,teachers,schoolName,adminEmails,classes,subjects,weeklyPlan,schoolSlots,dayPatterns,periodDefs,activePeriodId,savedPeriodBases,meetings,teacherDateOverrides,abWeekBase,dbLoaded,saveConflict,nameLock]);
 
   // ── 定期自動バックアップ（15分ごと・変更があった時のみ）──────────────────
   const lastBackupDataRef=useRef(null);
@@ -1165,11 +1272,12 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   const publish=async()=>{
     setPublishing(true);
     try{
+      const sealed=await sealForSave(saveRef.current); // 【v8_7_88】氏名に鍵をかけてから公開する
       // upsert: まずPATCH、行がなければPOST
       const patchRes=await sbFetch('/rest/v1/timetable_published?id=eq.main',{
         method:'PATCH',
         headers:{'Prefer':'return=minimal','Content-Type':'application/json'},
-        body:JSON.stringify({data:saveRef.current,published_at:new Date().toISOString()}),
+        body:JSON.stringify({data:sealed,published_at:new Date().toISOString()}),
       });
       // Supabase PATCHは行がない場合204を返すが0件更新
       // Content-Rangeヘッダーで件数確認
@@ -1179,14 +1287,14 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         await sbFetch('/rest/v1/timetable_published',{
           method:'POST',
           headers:{'Prefer':'return=minimal','Content-Type':'application/json'},
-          body:JSON.stringify({id:'main',data:saveRef.current,published_at:new Date().toISOString()}),
+          body:JSON.stringify({id:'main',data:sealed,published_at:new Date().toISOString()}),
         });
       }
       setHasUnpublished(false);
       setPublishedAt(new Date().toISOString());
       alert('✅ 確定・公開しました。生徒・教員ビューに反映されました。');
     }catch(e){
-      alert('公開に失敗しました。');
+      alert('公開に失敗しました。'+(nameLock?'（氏名の鍵がないため、公開を止めています）':''));
     }
     setPublishing(false);
   };
@@ -1249,6 +1357,39 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   const abWeekNow=dateMode?getABWeek(wkStart,abWeekBase):null;
   const abWeekNowRef=useRef(null);
   abWeekNowRef.current=abWeekNow;
+  // 【v8_7_80】変更（changes）と基本時間割（base）の索引。「その日・その時限」「その曜日・その時限」で引ける。
+  //   以前は、マスを1つ描くたびに、変更の全件（実データでは1,000件以上）を何度も端から調べていた。
+  //   索引から、その時間のものだけを取り出してから、今までと同じ条件で絞る（結果と並び順は同じ）。
+  const chgIndex=useMemo(()=>{const m=new Map();changes.forEach(c=>{const k=c.date+"|"+c.period;const a=m.get(k);if(a)a.push(c);else m.set(k,[c]);});return m;},[changes]);
+  const baseIndex=useMemo(()=>{const m=new Map();base.forEach(b=>{const k=b.day+"|"+b.period;const a=m.get(k);if(a)a.push(b);else m.set(k,[b]);});return m;},[base]);
+  const chgAtSlot=(d,p)=>chgIndex.get(d+"|"+p)||NO_ITEMS;
+  const baseAtSlot=(d,p)=>baseIndex.get(d+"|"+p)||NO_ITEMS;
+  // 【v8_7_72】その日・その時限に実際にある授業（週間日課変更）。「変更で入った授業」＋「変更で隠されていない基本時間割の授業」。
+  //   日課パターン（別の曜日・時限の授業を使う）、A/B週、別の時間へ動かした印（_removed）を反映する。
+  //   補欠の先生さがし（substStatus）と、出張で動かす授業（tripTodo）が、同じこの数え方を使う（以前は別々に書いていた）。
+  //   ign：数えない変更の id（いま編集している補欠の変更など）
+  const lessonsAtDate=(dt,pp,ign)=>lessonsAtOf({base,changes,dayPatterns},dt,pp,{ab:abWeekNow,ex:ign}); // 【v8_7_84】数え方は lessonsAtOf に1つにまとめた
+  // 【v8_7_55】出張で動かす授業：表示中の週で、出張の印がある（先生・日・時限）に、まだ残っている授業の一覧。
+  //   授業者別ビューの「取り消し線の授業」と同じ数え方（日課パターンで対応する基本時間割＋その日に動かしてきた授業。
+  //   別の時間へ動かしたもの・待機に置いたもの・補欠を頼んだものは数えない）。数えるだけで、時間割のデータは変えない。
+  const tripTodo=useMemo(()=>{
+    if(!dateMode)return[];
+    const out=[],seen=new Set();
+    try{
+      changes.forEach(m=>{
+        if(!m.isBlocked||m.note!=="出張"||!dates.includes(m.date))return;
+        (m.teacherIds||[]).forEach(tid=>{
+          const key=`${m.date}|${m.period}|${tid}`;
+          if(seen.has(key))return;seen.add(key);
+          // 【v8_7_72】その時間に実際にある授業のうち、この先生が持っているもの（補欠を頼んだ授業は、補欠の先生の授業に置き換わるので入らない）
+          lessonsAtDate(m.date,m.period).filter(e=>!e.isSubst&&(e.teacherIds||[]).includes(tid))
+            .forEach(lesson=>out.push({key:key+"|"+lesson.id,date:m.date,period:m.period,tid,lesson,marker:m}));
+        });
+      });
+    }catch(e){console.error("tripTodo error",e);}
+    out.sort((a,b)=>a.date<b.date?-1:a.date>b.date?1:a.period-b.period);
+    return out;
+  },[dateMode,changes,base,dates,dayPatterns,abWeekNow]);
   const isABVisible=(entry)=>{
     if(!entry?.altWeek)return true; // 毎週
     if(!abWeekNow)return true; // 基準週未設定→全表示
@@ -1266,7 +1407,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       }
       // 同一(date,period,class)に lesson と _removed が共存しうるため
       // lesson を優先（push順に依存しない2パス方式）
-      const chgs=changes.filter(c=>c.date===dayOrDate&&c.period===p&&c.classIds.includes(cid));
+      const chgs=chgAtSlot(dayOrDate,p).filter(c=>c.date===dayOrDate&&c.period===p&&c.classIds.includes(cid));
       const lesson=chgs.find(c=>!c._removed);
       if(lesson) return{...lesson,day:dowOf(dayOrDate),_ch:true};
       if(chgs.length>0) return null; // _removed のみ → 削除マーカー
@@ -1281,7 +1422,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
 
   // 学級別ビュー用: 同じセルに行事+出張など複数isBlockedが重なる場合を全て返す
   const gEsForCls=(date,p,cid)=>{
-    const chgs=changes.filter(c=>c.date===date&&c.period===p&&c.classIds.includes(cid));
+    const chgs=chgAtSlot(date,p).filter(c=>c.date===date&&c.period===p&&c.classIds.includes(cid));
 
     // カスタム時限パターンが設定されている場合は isBlocked より優先して表示
     const patDay=getPatDay(date,p);
@@ -1318,33 +1459,31 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       const patPer=getPatPeriod(dayOrDate,p);
       const isCustom=patDay!==actualDow||patPer!==p;
       // この先生の変更エントリ
-      const chgE=changes.filter(c=>c.date===dayOrDate&&c.period===p&&(c.teacherIds||[]).includes(tid)&&!c._removed);
+      const chgE=chgAtSlot(dayOrDate,p).filter(c=>c.date===dayOrDate&&c.period===p&&(c.teacherIds||[]).includes(tid)&&!c._removed);
       // 自分の変更エントリのclassIds（baseの重複表示を防ぐ）
       const myChgCids=new Set(chgE.flatMap(c=>c.classIds||[]));
       // _removedマーカーは「特定の先生のbaseを隠す」もの。teacherIdsを持っていれば自分宛のものだけ適用
       // （古いデータで teacherIds=[] のものは互換のため全先生に適用）
-      const myRemovedCids=new Set(changes.filter(c=>{
-        if(c.date!==dayOrDate||c.period!==p||!c._removed)return false;
+      const myRemovedCids=new Set(chgAtSlot(dayOrDate,p).filter(c=>{if(c.date!==dayOrDate||c.period!==p||!c._removed)return false;
         const tIds=c.teacherIds||[];
         return tIds.length===0||tIds.includes(tid);
       }).flatMap(c=>c.classIds||[]));
-      const teacherClassIds=new Set(base.filter(e=>e.day===patDay&&e.period===patPer&&(e.teacherIds||[]).includes(tid)).flatMap(e=>e.classIds||[]));
+      const teacherClassIds=new Set(baseAtSlot(patDay,patPer).filter(e=>e.day===patDay&&e.period===patPer&&(e.teacherIds||[]).includes(tid)).flatMap(e=>e.classIds||[]));
       // カスタム時限パターンがある場合はisBlockedを除外（パターンの授業を優先表示）
-      const blockedE=isCustom?[]:changes.filter(c=>c.date===dayOrDate&&c.period===p&&c.isBlocked&&(c.teacherIds||[]).length===0&&(c.classIds||[]).some(cid=>teacherClassIds.has(cid)));
+      const blockedE=isCustom?[]:chgAtSlot(dayOrDate,p).filter(c=>c.date===dayOrDate&&c.period===p&&c.isBlocked&&(c.teacherIds||[]).length===0&&(c.classIds||[]).some(cid=>teacherClassIds.has(cid)));
       const allChg=[...chgE,...blockedE.filter(b=>!chgE.find(c=>c.id===b.id))];
       // isBlocked（出張）と同クラスのbaseも隠す
       const myBlockedCids=new Set(blockedE.flatMap(c=>c.classIds||[]));
       // 自分のbaseは「自分宛 _removed」または「自分のlesson change と同クラス」の場合のみ隠す
       // 他の先生が同じクラスに来ても自分のbaseは表示（衝突として両方表示・conflict検出に任せる）
-      const baseE=base.filter(e=>
-        e.day===patDay&&e.period===patPer&&
+      const baseE=baseAtSlot(patDay,patPer).filter(e=>e.day===patDay&&e.period===patPer&&
         (e.teacherIds||[]).includes(tid)&&
         !(e.classIds||[]).some(x=>myChgCids.has(x)||myBlockedCids.has(x))&&
         !(e.classIds||[]).some(x=>myRemovedCids.has(x))
       );
       return[...allChg.map(e=>({...e,_ch:true})),...baseE.map(e=>({...e,_ch:false,...(isCustom?{_pat:true,_patDay:patDay,_patPeriod:patPer}:{})}))];
     }
-    return base.filter(e=>e.day===dayOrDate&&e.period===p&&e.teacherIds.includes(tid));
+    return baseAtSlot(dayOrDate,p).filter(e=>e.day===dayOrDate&&e.period===p&&e.teacherIds.includes(tid));
   };
 
   const conflicts=useMemo(()=>{
@@ -1741,6 +1880,54 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     )?.linkGroup;
   };
 
+  // 【v8_7_81】日課変更（週間日課変更）で、連動（通級など）の授業を動かすとき、相手の行き先を塞いでいる授業を、
+  //   動かす授業の元の時間へどかせるかを調べる。判定（ドラッグ中の「🔗↩ ○○を退かして連動移動できます」）と、
+  //   落としたときの処理の両方が、この同じ計算を使う（以前は、判定は基本時間割の作りで計算し、
+  //   落としたときの処理には「どかす」流れが無かったため、表示どおりに動かず、連動が外れていた）。
+  //   その週の実際の時間割（変更・出張・会議・勤務外・A/B週・日課パターン）で調べる。
+  //   返す値：null＝連動なし／{need:false}＝相手の行き先は空いている／{need:true,ok,blockers,names,lnames}
+  const linkSwapPlanDate=(srcEntry,srcDc,tgtDc,tgt)=>{
+    if(!srcEntry||!srcDc?.date||!tgtDc?.date)return null;
+    const lg=resolveLinkGroup(srcEntry);if(!lg)return null;
+    const linked=base.filter(e=>e.linkGroup===lg&&e.id!==srcEntry.id&&!(tgt&&e.id===tgt.id));
+    if(!linked.length)return null;
+    const lgAll=new Set([srcEntry.id,...linked.map(e=>e.id)]);
+    const ovl=(a,b,k)=>(a[k]||[]).some(x=>(b[k]||[]).includes(x));
+    const tdow=dowOf(tgtDc.date),sdow=dowOf(srcDc.date);
+    const tchFree=(tid,dt,dow,pp)=>{ // 出張など・会議・勤務外でないか
+      if(chgAtSlot(dt,pp).some(c=>c.date===dt&&c.period===pp&&c.isBlocked&&!c._removed&&(c.teacherIds||[]).includes(tid)))return false;
+      if(meetings.some(m=>m.day===dow&&m.period===pp&&(m.teacherIds||[]).includes(tid)))return false;
+      const t=teachers.find(x=>x.id===tid);
+      return !t||isSlotAvailable(t,dow,pp,dt,teacherDateOverrides);
+    };
+    const atTgt=lessonsAtDate(tgtDc.date,tgtDc.period).filter(e=>!lgAll.has(e.id)&&!(tgt&&e.id===tgt.id));
+    const blockers=[];let impossible=false;const why=[];
+    const tnm=id=>teachers.find(x=>x.id===id)?.name||"";
+    const cnm=e=>(e.classIds||[]).map(c=>classes.find(x=>x.id===c)?.name||c).join("・");
+    linked.forEach(le=>{
+      atTgt.forEach(e=>{
+        if(ovl(e,le,"classIds")){if(!blockers.includes(e))blockers.push(e);}
+        else if(ovl(e,le,"teacherIds")){ // 相手の先生が、行き先で別の授業を持っている
+          impossible=true;
+          const t=(le.teacherIds||[]).find(x=>(e.teacherIds||[]).includes(x));
+          why.push(`連動の相手の${le.subject}（${tnm(t)}先生）は、その時間に${e.subject}（${cnm(e)}）があります`);
+        }
+      });
+      (le.teacherIds||[]).forEach(t=>{if(!tchFree(t,tgtDc.date,tdow,tgtDc.period)){impossible=true;why.push(`連動の相手の${le.subject}（${tnm(t)}先生）は、その時間に入れません（出張など・会議・勤務外）`);}});
+    });
+    const lnames=linked.filter(le=>atTgt.some(e=>ovl(e,le,"classIds")||ovl(e,le,"teacherIds"))).map(e=>e.subject).join("・");
+    if(!blockers.length&&!impossible)return{need:false};
+    const atSrc=lessonsAtDate(srcDc.date,srcDc.period).filter(e=>!lgAll.has(e.id));
+    const ok=!impossible&&blockers.every(b=>{
+      const no=w=>{why.push(`${b.subject}（${cnm(b)}）を元の時間へどかせません（${w}）`);return false;};
+      if(b.linkGroup||resolveLinkGroup(b))return no("連動の授業");     // どかす相手も連動の授業なら、どかさない
+      if(b.isSubst)return no("補欠の授業");                              // 補欠の授業はどかさない
+      if(atSrc.some(e=>e.id!==b.id&&!blockers.includes(e)&&(ovl(e,b,"classIds")||ovl(e,b,"teacherIds"))))return no("元の時間で、学級か先生が重なる");
+      return (b.teacherIds||[]).every(t=>tchFree(t,srcDc.date,sdow,srcDc.period))||no("先生が入れない時間");
+    });
+    return{need:true,ok,blockers,names:blockers.map(b=>b.subject||"").filter(Boolean).join("・"),lnames,why:why[0]||""};
+  };
+
   const dragAnalysis=useMemo(()=>{
     if(!dragVisual)return null;
     const srcHk=dragVisual.srcHk;
@@ -1755,15 +1942,24 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     const srcPeriod=srcCell.dc.period;
     const srcDay=dateMode?dowOf(srcCell.dc.date||""):srcCell.dc.day;
     const result={[srcHk]:{type:"src"}};
+    const bIdsD=new Set((benchRef.current||[]).filter(Boolean).map(x=>x.id)); // 【v8_7_87】待機の駒（数えない）
     const rotViaCache=new Map(); // 【v8_7_40】(時限・日付)ごとの「重なる相手をどかす3コマ回転」の候補数（同じ枠は1回だけ探す）
     try{
       Object.entries(cellDataRef.current).forEach(([hk,cell])=>{
         if(hk===srcHk)return;
         const{entry:tgt,dc}=cell;
-        if(tgt?.isBlocked){result[hk]={type:"blocked"};return;}
+        if(tgt?.isBlocked){result[hk]={type:"blocked",blockNote:tgt.note||"",noDrop:true};return;}
         const tgtPeriod=dc.period;
         const tgtDay=dateMode?dowOf(dc.date||""):dc.day;
         if(!tgtDay){result[hk]={type:"blocked"};return;}
+        // 【v8_7_84】日課変更：動かす駒の学級に、その時間、行事・休みの印があるなら置けない（どのビューでも）
+        if(dateMode&&dc.date){
+          const ev=chgAtSlot(dc.date,tgtPeriod).find(c=>c.date===dc.date&&c.period===tgtPeriod&&c.isBlocked&&!c._removed&&!(c.teacherIds||[]).length&&(c.classIds||[]).some(x=>srcCids.has(x)));
+          if(ev){result[hk]={type:"blocked",blockNote:ev.note||"行事",noDrop:true};return;}
+        }
+        // 【v8_7_86】落とす先が、つかんだ駒と同じ授業（教科・学級・先生が同じ。A週・B週も同じ）なら、入れ替えても何も変わらない
+        //   （以前は重複解消パネルが開き、同じ授業を元の時間へどかす案が出ていた）
+        if(tgt&&!tgt._removed&&tgt.id!==srcCell.entry.id&&sameLessonAs(tgt,srcCell.entry)&&(tgt.altWeek||"")===(srcCell.entry.altWeek||"")){result[hk]={type:"blocked",same:true,noDrop:true};return;}
         // 教員ビュー: 異なる先生の列は「直接交換できる駒」のみ許可
         // （駒なし、または共通クラスを持たない駒は不可）
         if(srcCell.dc.matchTid&&dc.matchTid&&dc.matchTid!==srcCell.dc.matchTid){
@@ -1781,30 +1977,16 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         // baseMode: base のみ
         let othersInSlot;
         if(dateMode){
-          // 1) changes の lesson エントリ（対象日・時限）
-          const chgLessons=changes.filter(c=>
-            c.date===dc.date&&c.period===tgtPeriod&&
-            !c._removed&&!c.isBlocked&&
-            c.id!==srcCell.entry.id&&c.id!==tgt?.id
-          );
-          // 2) base エントリ（その曜日・時限、changesで_removedされていないもの）
-          const baseAtSlot=base.filter(e=>{
-            if(e.day!==tgtDay||e.period!==tgtPeriod)return false;
-            if(e.altWeek&&abWeekNow&&e.altWeek!==abWeekNow)return false; // 【v8_7_46】今週に無いA/B週の授業は数えない（落としたときの判定と同じ）
-            if(e.id===srcCell.entry.id||e.id===tgt?.id)return false;
-            if(e.isBlocked)return false;
-            const cancelled=changes.some(c=>
-              c.date===dc.date&&c.period===tgtPeriod&&c._removed&&
-              (c.classIds||[]).some(cid=>(e.classIds||[]).includes(cid))
-            );
-            return !cancelled;
-          });
-          othersInSlot=[...chgLessons,...baseAtSlot];
+          // 【v8_7_84】その日・その時限に実際にある授業は、補欠さがし・出張で動かす・行き先の提案と同じ lessonsAtDate で数える。
+          //   以前はここだけ別の数え方で、日課パターン（例：水曜に月曜の日課）を見ず実際の曜日の基本時間割を数え、
+          //   変更の授業で置き換わった基本の授業も数えていた。
+          othersInSlot=lessonsAtDate(dc.date,tgtPeriod).filter(e=>e.id!==srcCell.entry.id&&e.id!==tgt?.id);
         }else{
-          othersInSlot=base.filter(e=>
-            e.day===tgtDay&&e.period===tgtPeriod&&
-            e.id!==srcCell.entry.id&&e.id!==tgt?.id
-          );
+          // 【v8_7_87】基本時間割：その時間にある授業は baseLessonsOf で数える（待機の駒は数えない）。
+          //   基本時間割の「空き・不在」の印（isBlocked）は、今までどおり重なりとして数える。
+          const exS=new Set([srcCell.entry.id,tgt?.id].filter(x=>x!=null));
+          othersInSlot=[...baseLessonsOf(base,tgtDay,tgtPeriod,{bIds:bIdsD,ex:exS}),
+            ...baseAtSlot(tgtDay,tgtPeriod).filter(e=>e.isBlocked&&e.day===tgtDay&&e.period===tgtPeriod&&!exS.has(e.id))];
         }
 
         // クラス競合
@@ -1825,6 +2007,18 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           const t=teachers.find(x=>x.id===tid);
           return t&&!isSlotAvailable(t,tgtDay,tgtPeriod,dc.date||null,teacherDateOverrides);
         });
+        // 【v8_7_83】連動の相手は、いっしょに行き先へ動く。相手の先生が、行き先の時間に会議・勤務外なら、置けない（赤）。
+        //   以前は動かす駒の先生しか見ておらず、相手の先生が勤務外の時間へ「どかして解消」と出て、落とすと相手がそこへ入っていた。
+        const linkTids=[];
+        {
+          const _lg=resolveLinkGroup(srcCell.entry);
+          if(_lg)base.filter(e=>e.linkGroup===_lg&&e.id!==srcCell.entry.id&&!(tgt&&e.id===tgt.id)).forEach(le=>(le.teacherIds||[]).forEach(tid=>{
+            if(srcTidsArr.includes(tid))return;
+            if(meetings.some(m=>m.day===tgtDay&&m.period===tgtPeriod&&(m.teacherIds||[]).includes(tid))){if(!meetingTids.includes(tid)){meetingTids.push(tid);linkTids.push(tid);}return;}
+            const t=teachers.find(x=>x.id===tid);
+            if(t&&!isSlotAvailable(t,tgtDay,tgtPeriod,dc.date||null,teacherDateOverrides)&&!unavailTids.includes(tid)){unavailTids.push(tid);linkTids.push(tid);}
+          }));
+        }
 
         // クラス競合・不在は最優先（先生競合より前）
         if(conflictCids.length>0||unavailTids.length>0||meetingTids.length>0){
@@ -1844,14 +2038,15 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
             }
           }
           if(_viaCnt>0)result[hk]={type:"rotate",rotateSubject:_B.subject||"",rotateCount:_viaCnt,rotateVia:true,conflictEntries}; // conflictEntries は重なる相手の点滅用
-          else result[hk]={type:"conflict",conflictClasses:conflictCids,unavailTids,meetingTids,conflictEntries};
+          else result[hk]={type:"conflict",conflictClasses:conflictCids,unavailTids,meetingTids,conflictEntries,linkTids};
         }else{
           // 🔗 連動リンクの競合チェック（先生競合より優先：退かして移動できる場合を提案）
           const linkGroup=resolveLinkGroup(srcCell.entry);
           const linkedEntries=linkGroup
             ?base.filter(e=>e.linkGroup===linkGroup&&e.id!==srcCell.entry.id&&!(tgt&&e.id===tgt.id))
             :[];
-          const linkConflict=linkedEntries.length>0&&linkedEntries.some(e=>{
+          const lsPlan=dateMode?linkSwapPlanDate(srcCell.entry,srcCell.dc,dc,tgt):null; // 【v8_7_81】日課変更は、落としたときと同じ計算で判定する
+          const linkConflict=dateMode?!!(lsPlan&&lsPlan.need&&lsPlan.blockers.length>0):linkedEntries.length>0&&linkedEntries.some(e=>{
             return base.some(b=>
               b.day===tgtDay&&b.period===tgtPeriod&&
               (b.classIds||[]).some(cid=>(e.classIds||[]).includes(cid))&&
@@ -1860,7 +2055,19 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           });
           if(linkConflict){
             // 連動先が埋まっている → 邪魔している駒が srcDc に移動できるか確認
-            const canSwapToSrc=linkedEntries.every(le=>{
+            // 【v8_7_81】基本時間割でも、連動の相手の先生が、行き先で別の授業を持っているなら「どかして連動移動」できない
+            //   （以前は学級の重なりだけを見ていて、相手の先生が重なるのに「退かして連動移動できます」と出ていた）
+            let linkWhy="";
+            const lgIds=new Set([srcCell.entry.id,...linkedEntries.map(e=>e.id)]);
+            const leTchBusy=!dateMode&&linkedEntries.some(le=>{
+              const o=base.find(b=>b.day===tgtDay&&b.period===tgtPeriod&&!b.isBlocked&&!lgIds.has(b.id)&&!(tgt&&b.id===tgt.id)
+                &&!(b.altWeek&&le.altWeek&&b.altWeek!==le.altWeek)
+                &&(b.teacherIds||[]).some(t=>(le.teacherIds||[]).includes(t))&&!(b.classIds||[]).some(c=>(le.classIds||[]).includes(c)));
+              if(o){const t=(le.teacherIds||[]).find(x=>(o.teacherIds||[]).includes(x));
+                linkWhy=`連動の相手の${le.subject}（${tn(t)}先生）は、その時間に${o.subject}（${(o.classIds||[]).map(c=>cn(c)).join("・")}）があります`;}
+              return !!o;
+            });
+            const canSwapToSrc=dateMode?lsPlan.ok:!leTchBusy&&linkedEntries.every(le=>{
               const blocker=base.find(b=>
                 b.day===tgtDay&&b.period===tgtPeriod&&
                 (b.classIds||[]).some(cid=>(le.classIds||[]).includes(cid))&&
@@ -1892,7 +2099,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
             });
             if(canSwapToSrc){
               // 邪魔している駒を srcDc に退かせる → 推奨スワップとして水色表示
-              const blockerNames=linkedEntries.map(le=>{
+              const blockerNames=dateMode?lsPlan.names:linkedEntries.map(le=>{
                 const blocker=base.find(b=>
                   b.day===tgtDay&&b.period===tgtPeriod&&
                   (b.classIds||[]).some(cid=>(le.classIds||[]).includes(cid))&&
@@ -1903,10 +2110,10 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
               result[hk]={type:"linkswap",blockerNames,srcDay,srcPeriod};
             }else{
               // 退かすことができない → 黄色警告
-              const names=linkedEntries
+              const names=dateMode?lsPlan.lnames:linkedEntries
                 .filter(e=>base.some(b=>b.day===tgtDay&&b.period===tgtPeriod&&(b.classIds||[]).some(cid=>(e.classIds||[]).includes(cid))&&b.id!==e.id&&b.id!==srcCell.entry.id&&!(tgt&&b.id===tgt.id)))
                 .map(e=>e.subject).join('・');
-              result[hk]={type:"linkwarn",linkNames:names};
+              result[hk]={type:"linkwarn",linkNames:names,why:dateMode?lsPlan.why:linkWhy}; // 【v8_7_81】なぜ動かせないかも出す
             }
           }else if(conflictTids.length>0){
             // linkGroup で解決できない先生競合
@@ -1922,14 +2129,11 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
             // （合同授業・複数先生のコマでは、移動元で別の学級/先生と重なることがある）
             const srcDate=srcCell.dc.date||null;
             let srcOccupants;
+            // 【v8_7_87】移動元にある授業も、共通の数え方で（日課変更は lessonsAtDate＝日課パターン・元の授業を隠す印も見る。基本時間割は baseLessonsOf）
             if(dateMode){
-              const chgAtSrc=changes.filter(c=>c.date===srcDate&&c.period===srcPeriod&&!c._removed&&!c.isBlocked&&c.id!==srcCell.entry.id&&c.id!==tgt.id);
-              const overridden=new Set(chgAtSrc.flatMap(c=>c.classIds||[]));
-              const baseAtSrc=base.filter(e=>e.day===srcDay&&e.period===srcPeriod&&!e.isBlocked&&e.id!==srcCell.entry.id&&e.id!==tgt.id&&!(e.classIds||[]).some(cid=>overridden.has(cid))
-                &&!(e.altWeek&&abWeekNow&&e.altWeek!==abWeekNow)); // 【v8_7_46】今週に無いA/B週の授業は数えない
-              srcOccupants=[...chgAtSrc,...baseAtSrc];
+              srcOccupants=lessonsAtDate(srcDate,srcPeriod).filter(e=>e.id!==srcCell.entry.id&&e.id!==tgt.id);
             }else{
-              srcOccupants=base.filter(e=>e.day===srcDay&&e.period===srcPeriod&&!e.isBlocked&&e.id!==srcCell.entry.id&&e.id!==tgt.id);
+              srcOccupants=baseLessonsOf(base,srcDay,srcPeriod,{bIds:bIdsD,ex:new Set([srcCell.entry.id,tgt.id])});
             }
             const tgtCidsArr=tgt.classIds||[];
             const tgtTidsArr=tgt.teacherIds||[];
@@ -1965,6 +2169,50 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   dragAnalysisRef.current=dragAnalysis;
   // 【v8_7_44】落とすと重複解消パネルが開く赤のセル（入れ替えの赤・会議・不在は除く）
   const fixTarget=d=>!!(d&&d.type==="conflict"&&!d.swapBlocked&&!(d.meetingTids||[]).length&&!(d.unavailTids||[]).length&&(d.conflictEntries||[]).length);
+  // 【v8_7_77】1マスぶん、「重なる相手をどかせば置けるか」を調べる（結果 {ok,cost}。調べられないときは undefined）。
+  //   以前は、赤いマスに0.3秒止めたときの処理の中に書いていた。中身は同じ。
+  fixCheckRef.current=h=>{
+    const sd=dragRef.current;
+    if(!sd||!sd.entry||!panelFixRef.current)return undefined;
+    const d=dragAnalysisRef.current?.[h],cell=cellDataRef.current[h];
+    if(!d||!cell)return undefined;
+    let r={ok:false,cost:null};
+    // 【v8_7_46】落とす先のセルの授業が、動かす駒と同じ先生なら入れ替えにならず重複相手になるので、それもどかす相手に入れる
+    //   （以前は数えておらず、その授業がどかせないのに「どかして解消」と出ていた）
+    const items=[...(d.conflictEntries||[])];
+    const te=cell.entry;
+    if(te&&!te.isBlocked&&!te._removed&&te.id!==sd.entry.id&&(te.teacherIds||[]).some(t=>(sd.entry.teacherIds||[]).includes(t))&&!items.some(x=>x.id===te.id))items.push(te);
+    try{r=panelFixRef.current(sd.entry,sd.dc,cell.dc,items);}catch(err){console.error("fix check failed",err);}
+    return r;
+  };
+  // 【v8_7_77】つかんでいる間、いまの画面の赤いマス（重複）を、裏で少しずつ調べて、解消できるマスを自動でオレンジにする。
+  //   以前は、赤いマスに1つずつ0.3秒止めないと分からなかった。動きが重くならないよう、1回に使う時間を短く区切り、間をあけて続ける。
+  //   つかみ直したとき・学級や先生や日を切り替えたときは、最初からやり直す。
+  useEffect(()=>{
+    const srcHk=dragVisual?.srcHk;
+    if(!srcHk){setFixScanBusy(false);return;}
+    const token=++fixScanRef.current;
+    const pre=view==="class"?"cv":view==="teacher"?"tv":"dv";
+    let timer=null;
+    setFixScanBusy(true);
+    const step=()=>{
+      if(fixScanRef.current!==token||!dragRef.current||dragRef.current.srcHk!==srcHk)return;
+      const da=dragAnalysisRef.current||{};
+      const t0=performance.now();let did=0,left=0;
+      for(const h of Object.keys(da)){
+        if(!h.startsWith(pre)||(h in fixMapRef.current)||!fixTarget(da[h]))continue;
+        if(did>0&&performance.now()-t0>8){left++;continue;} // 1回に8ミリ秒まで。残りは次の回に
+        const r=fixCheckRef.current?fixCheckRef.current(h):undefined;
+        fixMapRef.current={...fixMapRef.current,[h]:r===undefined?{ok:false,cost:null}:r};did++;
+      }
+      if(did)setFixMap(fixMapRef.current);
+      if(left>0)timer=setTimeout(step,50);
+      else setFixScanBusy(false);
+    };
+    timer=setTimeout(step,400); // つかんだ直後は待つ（判定の色が出そろってから）
+    return()=>{clearTimeout(timer);};
+  },[dragVisual?.srcHk,view,selCls,selTch,selDi,dayWeek,dateMode]);
+
   // 調べた結果、パネルで解けるセルはオレンジ（fixable）として描く
   const withFix=(d,hk)=>{
     const r=fixMap[hk];
@@ -2320,7 +2568,11 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       const tgtDateDow=dowOf(tgtDc.date||"");
       const lgAllIds=new Set([srcEntry.id,...linkedEntries.map(e=>e.id)]);
       // 連動先の移動先での競合チェック
-      const blockedLinks=linkedEntries.filter(le=>{
+      // 【v8_7_81】判定と同じ計算で、塞いでいる授業を元の時間へどかせるなら、どかしてから連動の相手もいっしょに動かす
+      const swapPlan=linkSwapPlanDate(srcEntry,srcDc,tgtDc,tgtEntry);
+      const swapBlockers=(swapPlan&&swapPlan.need&&swapPlan.ok)?swapPlan.blockers:[];
+      const swapBlockerIds=new Set(swapBlockers.map(b=>b.id));
+      const blockedLinks0=linkedEntries.filter(le=>{
         const leCids=new Set(le.classIds||[]);
         const leTids=new Set(le.teacherIds||[]);
         // changesに競合するlessonがあるか
@@ -2340,9 +2592,11 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         });
         return baseConflict;
       });
+      const blockedLinks=swapBlockers.length?[]:blockedLinks0; // どかせるときは、塞がっていないものとして扱う
 
       setChangesH(p=>{
         let u=p.filter(c=>{
+          if(swapBlockerIds.has(c.id))return false; // 【v8_7_81】どかす授業が変更の授業なら、いったん外して、元の時間へ入れ直す
           // ════ tgtDc ════
           if(c.date===tgtDc.date&&c.period===tgtDc.period){
             // srcEntry 自身の既存 lesson（teacherIdで絞る）
@@ -2432,6 +2686,15 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           }
         }
 
+        // 【v8_7_81】塞いでいた授業を、動かす授業の元の時間（srcDc）へ。基本時間割の授業なら、行き先（tgtDc）で隠す印も付ける
+        swapBlockers.forEach((b,i)=>{
+          u.push({id:ts+50+i*2,date:srcDc.date,period:srcDc.period,
+            classIds:b.classIds,teacherIds:b.teacherIds||[],subject:b.subject,isSubst:false,note:"（連動のため移動）"});
+          if(!p.some(c=>c.id===b.id)){
+            u.push({id:ts+50+i*2+1,date:tgtDc.date,period:tgtDc.period,
+              classIds:b.classIds,teacherIds:b.teacherIds||[],subject:"",isSubst:false,_removed:true,note:""});
+          }
+        });
         // 🔗 競合なしの場合、連動エントリ分も changes に追加
         if(blockedLinks.length===0){
           linkedEntries.forEach((le,i)=>{
@@ -2455,7 +2718,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           setLinkNotice({text:`⚠️ 「${names}」は移動先が塞がっているためリンクを外して移動しました`,type:"warn"});
         }else{
           const names=linkedEntries.map(e=>`${e.subject}（${(e.classIds||[]).map(c=>classes.find(x=>x.id===c)?.name||c).join('・')}）`).join('、');
-          setLinkNotice({text:`🔗 ${names} も ${tgtDc.period}限に連動移動しました`,type:"info"});
+          const moved=swapBlockers.map(e=>`${e.subject}（${(e.classIds||[]).map(c=>classes.find(x=>x.id===c)?.name||c).join('・')}）`).join('、');
+          setLinkNotice({text:`🔗 ${names} も ${tgtDc.period}限に連動移動しました${moved?`。${moved} を ${fmtMD(srcDc.date)}（${dowOf(srcDc.date)}）${srcDc.period}限へどかしました`:""}`,type:"info"});
         }
         setTimeout(()=>setLinkNotice(null),4000);
       }
@@ -2612,11 +2876,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   //   候補に移動先 _chainDc={day,period,date} を付ける。参照は ref とモジュール関数のみ（初回レンダー固定のクロージャでも最新値を読む）。
   // 【v8_7_40】3つ目の駒(C)が動かす駒(A)と「同じ授業」（同じ教科・同じ学級・同じ先生）なら候補にしない。
   //   C は A の元の位置へ入るので、A が抜けた所に同じ授業が戻るだけになり、回す意味がないため。
-  const sameLessonAs=(x,y)=>{
-    if(!x||!y||(x.subject||"")!==(y.subject||""))return false;
-    const xc=x.classIds||[],yc=y.classIds||[],xt=x.teacherIds||[],yt=y.teacherIds||[];
-    return xc.length===yc.length&&xc.every(c=>yc.includes(c))&&xt.length===yt.length&&xt.every(t=>yt.includes(t));
-  };
+  //   （sameLessonAs は v8_7_86 からモジュールの上のほうにある。ドラッグ中の判定からも使うため）
   const chainCandidatesDateFn=(srcEntry,srcDc,tgtEntry,tgtDc)=>{
     const sharedCids=(srcEntry.classIds||[]).filter(cid=>(tgtEntry?.classIds||[]).includes(cid));
     if(sharedCids.length===0)return[];
@@ -2624,28 +2884,23 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     const baseE=sv.base||[],changesE=sv.changes||[],meetingsL=sv.meetings||[],teachersL=sv.teachers||[],ovr=sv.teacherDateOverrides||[],pats=sv.dayPatterns||[];
     const bIds=new Set((benchRef.current||[]).filter(Boolean).map(x=>x.id));
     const ab=abWeekNowRef.current;
-    const abOk=b=>!b.altWeek||!ab||b.altWeek===ab;
+    const abOk=b=>abWeekOk(b,ab);
     const patOf=date=>pats.find(dp=>dp.date===date);
     const patDayOf=(date,pp)=>{const pt=patOf(date);return pt?.periods?.[String(pp)]?.day||pt?.useDay||dowOf(date);};
     const patPerOf=(date,pp)=>{const pt=patOf(date);const v=pt?.periods?.[String(pp)]?.period;return v!=null?v:pp;};
     // (日付,時限) に実際にある授業。changes の授業＋（changes で上書き・取消されていない）base の授業
-    const occAt=(dt,pp)=>{
-      const patD=patDayOf(dt,pp),patP=patPerOf(dt,pp);
-      const overridden=new Set(changesE.filter(c=>c.date===dt&&c.period===pp).flatMap(c=>c.classIds||[]));
-      const res=[];
-      changesE.forEach(c=>{if(c._removed||c.isBlocked)return;if(c.date===dt&&c.period===pp)res.push(c);});
-      baseE.forEach(b=>{
-        if(b.isBlocked||bIds.has(b.id)||!abOk(b))return;
-        if(b.day===patD&&b.period===patP&&!(b.classIds||[]).some(cid=>overridden.has(cid)))res.push(b);
-      });
-      return res;
-    };
+    // 【v8_7_80】索引（chgAtOf / baseAtOf）から、その日・その時限のものだけを取り出して、今までと同じ条件で絞る。
+    //   以前は、呼ばれるたびに変更と基本時間割の全件を端から調べていて、駒をつかんで動かす間の時間の大半をここで使っていた（計測で確認）。
+    // 【v8_7_82】数え方を lessonsAtDate（補欠さがし・出張で動かす・行き先の提案と同じ）にそろえた。
+    //   以前は、その時間にある変更なら何でも（出張の印・元の授業を隠す印も）、その学級の基本時間割の授業を全部隠していた。
+    //   そのため、出張の印がある時間では、まだ残っている授業が見えず、学級が重なる3コマ回転の案が出ていた（決まりの確認で見つけた）。
+    const occAt=(dt,pp)=>lessonsAtOf(sv,dt,pp,{ab,bIds}); // 【v8_7_84】lessonsAtOf に1つにまとめた
     // その枠で出張などで塞がっている先生
     const blockedTids=(dt,pp)=>{
       const patD=patDayOf(dt,pp),patP=patPerOf(dt,pp);
       const st=new Set();
-      changesE.forEach(c=>{if(c.isBlocked&&!c._removed&&c.date===dt&&c.period===pp)(c.teacherIds||[]).forEach(t=>st.add(t));});
-      baseE.forEach(b=>{if(b.isBlocked&&b.day===patD&&b.period===patP)(b.teacherIds||[]).forEach(t=>st.add(t));});
+      chgAtOf(changesE,dt,pp).forEach(c=>{if(c.isBlocked&&!c._removed&&c.date===dt&&c.period===pp)(c.teacherIds||[]).forEach(t=>st.add(t));});
+      baseAtOf(baseE,patD,patP).forEach(b=>{if(b.isBlocked&&b.day===patD&&b.period===patP)(b.teacherIds||[]).forEach(t=>st.add(t));});
       return st;
     };
     // 先生が(日付,時限)に出勤でき、会議・出張が入っていないか
@@ -2663,6 +2918,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     // piece を (dt,pp) に置いたとき、3コマ当事者(involved)以外の授業と学級・先生が重ならないか
     const fits=(piece,dt,pp,involved)=>{
       if(!tOk(piece.teacherIds,dt,pp))return false;
+      if(!clsFreeOf(sv,piece,dt,pp))return false; // 【v8_7_84】学級の行事の時間には入れない
       const cids=new Set(piece.classIds||[]),tids=new Set(piece.teacherIds||[]);
       return !occAt(dt,pp).some(o=>!involved.has(o.id)&&((o.classIds||[]).some(c=>cids.has(c))||(o.teacherIds||[]).some(t=>tids.has(t))));
     };
@@ -2695,14 +2951,17 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     const srcSlotKey=`${srcDc.day}|${srcDc.period}`;
     const tgtSlotKey=`${tgtDc.day}|${tgtDc.period}`;
     const baseSnap=saveRef.current?.base||[];
+    const bIdsC=new Set((benchRef.current||[]).filter(Boolean).map(x=>x.id));
     // 学級競合チェック：指定スロットにclassIdsの授業が他にあるか（3コマ当事者を除く）
     const hasClassConflictAt=(classIds,day,period,excludeIds)=>{
       const cidSet=new Set(classIds);
-      return baseSnap.some(b=>
-        b.day===day&&b.period===period&&!b.isBlocked&&!b._removed&&
-        !excludeIds.has(b.id)&&
-        (b.classIds||[]).some(cid=>cidSet.has(cid))
-      );
+      return baseLessonsOf(baseSnap,day,period,{ex:excludeIds,bIds:bIdsC}).some(b=>(b.classIds||[]).some(cid=>cidSet.has(cid))); // 【v8_7_85】baseLessonsOf
+    };
+    // 【v8_7_82】先生が、その時間にほかの授業を持っていないか（3コマ当事者を除く。A週とB週は別に数える）。
+    //   以前は会議・勤務外・出張などしか見ておらず、先生が2つの授業を同時に持つ3コマ回転の案が出ていた（決まりの確認で見つけた）。
+    const hasTeacherLessonAt=(who,day,period,excludeIds)=>{
+      const tids=new Set(who.teacherIds||[]);
+      return baseLessonsOf(baseSnap,day,period,{ex:excludeIds,bIds:bIdsC}).some(b=>abClash(b,who)&&(b.teacherIds||[]).some(t=>tids.has(t))); // 【v8_7_85】baseLessonsOf
     };
     return baseSnap.filter(e=>{
       if(e.id===srcEntry.id||e.id===tgtEntry.id)return false;
@@ -2716,6 +2975,9 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       if(hasSlotConflict.current(tgtEntry.teacherIds||[],e.day,e.period))return false;
       if(hasSlotConflict.current(e.teacherIds||[],srcDc.day,srcDc.period))return false;
       if(hasSlotConflict.current(srcEntry.teacherIds||[],tgtDc.day,tgtDc.period))return false;
+      if(hasTeacherLessonAt(tgtEntry,e.day,e.period,involved))return false;     // B の先生が、C の時間に別の授業
+      if(hasTeacherLessonAt(e,srcDc.day,srcDc.period,involved))return false;     // C の先生が、A の元の時間に別の授業
+      if(hasTeacherLessonAt(srcEntry,tgtDc.day,tgtDc.period,involved))return false; // A の先生が、B の時間に別の授業
       // 学級競合チェック（3コマ当事者以外の授業と被っていないか）
       if(hasClassConflictAt(tgtEntry.classIds||[],e.day,e.period,involved))return false;  // B→Cスロット
       if(hasClassConflictAt(e.classIds||[],srcDc.day,srcDc.period,involved))return false;  // C→Aスロット
@@ -2735,10 +2997,11 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     if(!srcEntry||!tgtDc||!(items||[]).length)return{ok:false,cost:null};
     const dm=!!(dateModeRef.current&&tgtDc.date);
     const sv=saveRef.current||{};
+    if(dm&&!clsFreeOf(sv,srcEntry,tgtDc.date,tgtDc.period))return{ok:false,cost:null}; // 【v8_7_84】行き先が、学級の行事の時間
     const baseE=sv.base||[],changesE=sv.changes||[],teachersL=sv.teachers||[],meetingsL=sv.meetings||[],ovr=sv.teacherDateOverrides||[],pats=sv.dayPatterns||[],ssCfg=sv.schoolSlots;
     const bIds=new Set((benchRef.current||[]).filter(Boolean).map(x=>x.id));
     const ab=abWeekNowRef.current;
-    const abOk=b=>!b.altWeek||!ab||b.altWeek===ab;
+    const abOk=b=>abWeekOk(b,ab);
     const usedSlotSet=new Set(baseE.filter(b=>b.day&&b.period).map(b=>`${b.day}-${b.period}`));
     const slotUsable=(d,p)=>ssCfg?((ssCfg[d]||[]).includes(p)):usedSlotSet.has(`${d}-${p}`);
     const patOf=date=>pats.find(dp=>dp.date===date);
@@ -2759,26 +3022,25 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     const isHome=(e,x)=>dm?(e.date?(x.date===e.date&&x.period===e.period):(x.pd===e.day&&x.pp===e.period)):(x.day===e.day&&x.period===e.period);
     // その時間にいる授業（ex の駒は動く＝いないものとする）
     const occ=(x,ex)=>{
-      if(!dm)return baseE.filter(b=>b.day===x.day&&b.period===x.period&&!b.isBlocked&&!b._removed&&!bIds.has(b.id)&&!ex.has(b.id)&&abOk(b));
-      const ovd=new Set(changesE.filter(c=>c.date===x.date&&c.period===x.period&&!ex.has(c.id)).flatMap(c=>c.classIds||[]));
-      return[
-        ...changesE.filter(c=>c.date===x.date&&c.period===x.period&&!c._removed&&!c.isBlocked&&!ex.has(c.id)),
-        ...baseE.filter(b=>b.day===x.pd&&b.period===x.pp&&!b.isBlocked&&!bIds.has(b.id)&&!ex.has(b.id)&&abOk(b)&&!(b.classIds||[]).some(c=>ovd.has(c))),
-      ];
+      if(!dm)return baseLessonsOf(baseE,x.day,x.period,{ab,bIds,ex}); // 【v8_7_85】
+      return lessonsAtOf(sv,x.date,x.period,{ab,bIds,ex}); // 【v8_7_84】数え方を lessonsAtOf に1つにまとめた（以前は出張・行事の印でも基本時間割の授業を隠していた）
     };
     // 【v8_7_46】出張・欠課（isBlocked）・会議の時間にも入れない（出張の先生の授業を、その出張の時間へどかして「解消」と出ていた）
     const blkT=x=>{const st=new Set();
       if(dm)changesE.forEach(c=>{if(c.isBlocked&&!c._removed&&c.date===x.date&&c.period===x.period)(c.teacherIds||[]).forEach(t=>st.add(t));});
       baseE.forEach(b=>{if(b.isBlocked&&b.day===x.pd&&b.period===x.pp)(b.teacherIds||[]).forEach(t=>st.add(t));});
       return st;};
-    const tAvail=(tids,x)=>{const bt=blkT(x);return(tids||[]).every(tid=>{
+    const tAvail=(tids,x,cids)=>{if(cids&&dm&&!clsFreeOf(sv,{classIds:cids},x.date,x.period))return false;const bt=blkT(x);return(tids||[]).every(tid=>{
       if(bt.has(tid))return false;
       if(meetingsL.some(m=>m.day===x.day&&m.period===x.period&&(m.teacherIds||[]).includes(tid)))return false;
       const t=teachersL.find(z=>z.id===tid);return!t||(dm?isSlotAvailable(t,x.day,x.period,x.date,ovr):isSlotAvailable(t,x.day,x.period));});};
     const noMeeting=(tids,x)=>!meetingsL.some(m=>m.day===x.day&&m.period===x.period&&(m.teacherIds||[]).some(t=>(tids||[]).includes(t)));
     // e と学級・先生が重なる授業（移動元では、主役の学級・先生は抜けて空くものとする）
     const blockersOf=(e,x,ex)=>{
-      const fc=isS(x)?new Set(srcEntry.classIds||[]):new Set(),ft=isS(x)?new Set(srcEntry.teacherIds||[]):new Set();
+      // 【v8_7_83】基本時間割では、主役は occ から除いてあるので、移動元の学級・先生を一律に「空く」とはしない
+      //   （A週・B週の授業が同じ時間にあるとき、残るほうの授業を見落とし、重なる案で「どかして解消」と出ていた）
+      const sx=dm&&isS(x);
+      const fc=sx?new Set(srcEntry.classIds||[]):new Set(),ft=sx?new Set(srcEntry.teacherIds||[]):new Set();
       const ec=(e.classIds||[]).filter(c=>!fc.has(c)),et=(e.teacherIds||[]).filter(t=>!ft.has(t));
       return occ(x,ex).filter(o=>(o.classIds||[]).some(c=>ec.includes(c))||(o.teacherIds||[]).some(t=>et.includes(t)));
     };
@@ -2790,29 +3052,60 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     let cost=1;
     // 今週に無いA/B週の授業は、どかす相手に入れない（週間日課変更）
     items=(items||[]).filter(e=>!dm||abOk(e));
+    // 【v8_7_83】基本時間割：連動の相手も行き先へ動くので、相手の先生・学級が、行き先でどかす相手以外とぶつかるなら解消できない
+    if(!dm){
+      const lg=resolveLinkGroup(srcEntry);
+      const partners=lg?baseE.filter(b=>b.linkGroup===lg&&b.id!==srcEntry.id&&!items.some(it=>it.id===b.id)):[];
+      const Tx=slots.find(isT);
+      if(partners.length){
+        if(!Tx)return{ok:false,cost:null};
+        const exP=new Set([srcEntry.id,...partners.map(b=>b.id),...items.map(it=>it.id)]);
+        for(const le of partners){
+          if(!tAvail(le.teacherIds,Tx)||!noMeeting(le.teacherIds,Tx))return{ok:false,cost:null};
+          if(occ(Tx,exP).some(o=>!(o.altWeek&&le.altWeek&&o.altWeek!==le.altWeek)&&((o.classIds||[]).some(c=>(le.classIds||[]).includes(c))||(o.teacherIds||[]).some(t=>(le.teacherIds||[]).includes(t)))))return{ok:false,cost:null};
+        }
+      }
+    }
+    // 【v8_7_52】基本原則：どの学級にも「授業の無い時間」を新しく作らない。
+    //   ①重複相手の学級は、主役の学級に含まれること（含まれない学級は、主役が来ても空いてしまう＝先生だけの重なりなど）
+    //   ②主役が抜けて空く時間（★）は、主役の学級の授業で埋めること。★を埋めるべき相手は★へ動かす
+    //   ③玉突きでどかす授業の学級は、そこへ入る相手の学級に含まれること
+    const mainC=srcEntry.classIds||[];
+    const subOf=(x,y)=>(x.classIds||[]).every(c=>(y.classIds||[]).includes(c));
+    const Sx=slots.find(isS)||null;
+    const remainAtS=new Set(Sx?occ(Sx,new Set([srcEntry.id])).flatMap(o=>o.classIds||[]):[]);
+    const Hrem=new Set(Sx?mainC.filter(c=>!remainAtS.has(c)):[]); // ★で授業が無くなる学級
+    const needsS=e=>(e.classIds||[]).some(c=>Hrem.has(c));
+    items=[...items].sort((a,b)=>(needsS(b)?1:0)-(needsS(a)?1:0)); // ★を埋める相手から決める
     for(const e of items){
+      if(!subOf(e,{classIds:mainC}))return{ok:false,cost:null}; // ①
       const ex=new Set([e.id,srcEntry.id]);
-      const cand=slots.filter(x=>!isT(x)&&!isHome(e,x));
+      const nS=needsS(e);
+      const cand=slots.filter(x=>!isT(x)&&!isHome(e,x)&&(!nS||isS(x))&&!(isS(x)&&sameAsSrc(e))); // ②（【v8_7_86】同じ授業を主役の元の時間へ戻すだけの案は除く）
+      const done=x=>{if(nS)(e.classIds||[]).forEach(c=>Hrem.delete(c));};
       // ① 空き時間へそのまま
-      const dx=cand.find(x=>tAvail(e.teacherIds,x)&&blockersOf2(e,x,ex).length===0);
-      if(dx){placed.push({e,x:dx});cost+=1;continue;}
+      const dx=cand.find(x=>tAvail(e.teacherIds,x,e.classIds)&&blockersOf2(e,x,ex).length===0);
+      if(dx){placed.push({e,x:dx});done(dx);cost+=1;continue;}
       // ② 塞いでいる授業を1つ別の時間へ（玉突き1手）
       const chainOk=cand.some(x=>{
-        if(!tAvail(e.teacherIds,x)||!noMeeting(e.teacherIds,x))return false;
+        if(!tAvail(e.teacherIds,x,e.classIds)||!noMeeting(e.teacherIds,x))return false;
         const bl=blockersOf2(e,x,ex);
         if(bl.some(b=>placed.some(pl=>pl.e.id===b.id)))return false; // 先に決めた相手はもうどかさない
         if(bl.length!==1)return false;
         const c=bl[0];
         if(c.altWeek||c.linkGroup||c.isBlocked||sameAsSrc(c))return false;
+        if(!subOf(c,e))return false; // ③
         const ex2=new Set([...ex,c.id]);
-        const x2=slots.find(x2=>x2!==x&&!isT(x2)&&!isHome(c,x2)&&tAvail(c.teacherIds,x2)&&noMeeting(c.teacherIds,x2)&&blockersOf2(c,x2,ex2).length===0);
-        if(x2){placed.push({e,x},{e:c,x:x2});return true;}
+        const x2=slots.find(x2=>x2!==x&&!isT(x2)&&!isHome(c,x2)&&tAvail(c.teacherIds,x2,c.classIds)&&noMeeting(c.teacherIds,x2)&&blockersOf2(c,x2,ex2).length===0);
+        if(x2){placed.push({e,x},{e:c,x:x2,f:x});done(x);return true;}
         return false;
       });
       if(chainOk){cost+=2;continue;}
       return{ok:false,cost:null};
     }
-    return{ok:true,cost};
+    if(Hrem.size)return{ok:false,cost:null}; // ★が埋まらない＝学級に授業の無い時間ができる
+    // 【v8_7_83】moves＝どかす駒の行き先（主役は含まない。f＝元の時間。無いときは落とす先）。決まりの確認（tests/rules.cjs）で使う
+    return{ok:true,cost,moves:placed.map(pl=>({entry:pl.e,from:pl.f||null,to:pl.x}))};
   };
   const executeChainSwap=(srcEntry,srcDc,tgtEntry,tgtDc,cEntry,cDc)=>{
     saveHistory();
@@ -3132,17 +3425,10 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           const d0=dragAnalysisRef.current?.[h];
           if(d0&&d0.type==="conflict"&&!d0.swapBlocked&&!(d0.meetingTids||[]).length&&!(d0.unavailTids||[]).length&&(d0.conflictEntries||[]).length){
             fixTimerRef.current=setTimeout(()=>{
-              const s=dragRef.current;
-              if(!s||hoverHkRef.current!==h||!panelFixRef.current)return;
-              const d=dragAnalysisRef.current?.[h],cell=cellDataRef.current[h];
-              if(!d||!cell)return;
-              let r={ok:false,cost:null};
-              // 【v8_7_46】落とす先のセルの授業が、動かす駒と同じ先生なら入れ替えにならず重複相手になるので、それもどかす相手に入れる
-              //   （以前は数えておらず、その授業がどかせないのに「どかして解消」と出ていた）
-              const items=[...(d.conflictEntries||[])];
-              const te=cell.entry;
-              if(te&&!te.isBlocked&&!te._removed&&te.id!==s.entry.id&&(te.teacherIds||[]).some(t=>(s.entry.teacherIds||[]).includes(t))&&!items.some(x=>x.id===te.id))items.push(te);
-              try{r=panelFixRef.current(s.entry,s.dc,cell.dc,items);}catch(err){console.error("fix check failed",err);}
+              if(hoverHkRef.current!==h||!fixCheckRef.current)return;
+              if(h in fixMapRef.current)return; // 裏での自動調べが先に済ませていた
+              const r=fixCheckRef.current(h);   // 【v8_7_77】調べる中身は fixCheckRef に1つにまとめた（裏での自動調べと同じ）
+              if(r===undefined)return;
               fixMapRef.current={...fixMapRef.current,[h]:r};
               setFixMap(fixMapRef.current);
             },300);
@@ -3218,6 +3504,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         const tgtHk=td?.getAttribute('data-hk');
         if(tgtHk&&tgtHk!==src.srcHk){
           const tgt=cellDataRef.current[tgtHk];
+          // 【v8_7_84】ドラッグ中に「🚫 ○○の時間には移動できません」と出したマス（出張・行事などの印）へ落としたときは、動かさない（以前は表示と違って動いていた）
+          if(tgt&&dragAnalysisRef.current?.[tgtHk]?.noDrop){setDragVisual(null);hoverHkRef.current=null;setHoverHk(null);return;}
           if(tgt){
             // ── 授業者一覧ビューの禁止操作ガード ──
             // 別の先生の枠は「直接交換（共通クラスあり）」のみ許可
@@ -3290,7 +3578,10 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
             const slotChgCids=dateModeRef.current?new Set(_changes.filter(c=>c.date===tgtDate&&c.period===tgt.dc.period&&!c._removed).flatMap(c=>c.classIds||[])):new Set();
             const allAtSlotBase=_base.filter(e=>e.day===tgtPatDay&&e.period===tgtPatPer&&!e.isBlocked&&!benchIds.has(e.id)&&(e2=>!e2.altWeek||!abWeekNowRef.current||e2.altWeek===abWeekNowRef.current)(e)&&![...(e.classIds||[])].some(cid=>slotChgCids.has(cid)));
             const allAtSlotChg=dateModeRef.current?_changes.filter(c=>c.date===tgtDate&&c.period===tgt.dc.period&&!c._removed&&!c.isBlocked):[];
-            const allAtSlotForConflict=[...allAtSlotChg,...allAtSlotBase].filter((e,i,a)=>a.findIndex(x=>x.id===e.id)===i);
+            // 【v8_7_84】日課変更では、その時間にある授業を lessonsAtOf（表・補欠さがし・行き先の提案と同じ数え方）で数える
+            const allAtSlotForConflict=dateModeRef.current
+              ?lessonsAtOf(saveRef.current||{},tgtDate,tgt.dc.period,{ab:abWeekNowRef.current,bIds:benchIds})
+              :[...allAtSlotChg,...allAtSlotBase].filter((e,i,a)=>a.findIndex(x=>x.id===e.id)===i);
             srcCidsList.forEach(cid=>{
               if(!validCidSet.has(cid))return; // ゴーストクラスIDは無視
               // 学級別ビューで表示中クラスのセルが空きなら → ghost の可能性あり → スキップ
@@ -3343,7 +3634,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                 if(!validCidSet.has(cid))return;
                 const tgtDay2=dateModeRef.current?dowOf(tgt.dc.date):tgt.dc.day;
                 const co2=dateModeRef.current?new Set(_changes.filter(c=>c.date===tgt.dc.date&&c.period===tgt.dc.period&&!c._removed).flatMap(c=>c.classIds||[])):new Set();
-                const allAtSlot2=[
+                const allAtSlot2=dateModeRef.current?allAtSlotForConflict.filter(e=>(e.classIds||[]).includes(cid)):[ // 【v8_7_84】上と同じ数え方
                   ...(dateModeRef.current?_changes.filter(c=>c.date===tgt.dc.date&&c.period===tgt.dc.period&&(c.classIds||[]).includes(cid)&&!c._removed&&!c.isBlocked):[]),
                   ..._base.filter(e=>e.day===tgtDay2&&e.period===tgt.dc.period&&(e.classIds||[]).includes(cid)&&!e.isBlocked&&(!dateModeRef.current||!co2.has(cid))&&(e2=>!e2.altWeek||!abWeekNowRef.current||e2.altWeek===abWeekNowRef.current)(e)),
                 ].filter((e,i,a)=>a.findIndex(x=>x.id===e.id)===i);
@@ -3410,12 +3701,14 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                     if(!slotUsable(d,p))return; // 学校として使っていない時限は除外
                     if(d===(e.day||tgt.dc.day)&&p===e.period)return;
                     if(d===tgt.dc.day&&p===tgt.dc.period)return;
+                    if(d===src.dc.day&&p===src.dc.period&&sameAsSrc(e))return; // 【v8_7_86】主役と同じ授業を、主役の元の時間へ戻すだけの案は出さない
                     const abNow=abWeekNowRef.current;
-                    const abOk=e=>!e.altWeek||!abNow||e.altWeek===abNow;
+                    const abOk=e=>abWeekOk(e,abNow);
                     const __b=saveRef.current?.base||base;
-                    const classOk=![...eCids].some(cid=>__b.some(b=>b.day===d&&b.period===p&&(b.classIds||[]).includes(cid)&&!b.isBlocked&&!excludeIds.has(b.id)&&abOk(b)));
+                    const Lb=baseLessonsOf(__b,d,p,{ab:abNow,ex:excludeIds,bIds:benchIds}); // 【v8_7_85】
+                    const classOk=![...eCids].some(cid=>Lb.some(b=>(b.classIds||[]).includes(cid)));
                     const teacherOk=![...eTids].some(tid=>{
-                      if(__b.some(b=>b.day===d&&b.period===p&&(b.teacherIds||[]).includes(tid)&&!b.isBlocked&&!excludeIds.has(b.id)&&abOk(b)))return true;
+                      if(Lb.some(b=>(b.teacherIds||[]).includes(tid)))return true;
                       const t=currentTeachersSnap.find(x=>x.id===tid);
                       return t&&!isSlotAvailable(t,d,p);
                     });
@@ -3433,7 +3726,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                   // datesRef.current に差し替え（changes も同様に saveRef 経由で最新を見る）。
                   const curDates=datesRef.current||[];
                   const abNow2=abWeekNowRef.current;
-                  const abOk2=b=>!b.altWeek||!abNow2||b.altWeek===abNow2; // A/B週で実際に表示されるbaseのみ対象
+                  const abOk2=b=>abWeekOk(b,abNow2); // A/B週で実際に表示されるbaseのみ対象
                   // 日課パターン解決（saveRefから常に最新を参照）
                   // 例: 月曜6限に「火曜3限」を割り当てている日は、そのスロットの中身・空き判定は火曜3限で行う
                   const patFor=date=>(saveRef.current?.dayPatterns||[]).find(dp=>dp.date===date);
@@ -3451,31 +3744,21 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                       if(dt===(e.date||'')&&p===e.period)return;
                       // 重複相手の現在スロット（base entry は date を持たないため day で判定）も除外
                       if(!e.date&&patD===e.day&&patP===e.period)return;
-                      // changesとbaseの両方で学級・先生が空いているか確認
-                      const chgCidsAtSlot=new Set((saveRef.current?.changes||changes).filter(c=>c.date===dt&&c.period===p&&!c._removed&&!c.isBlocked&&!excludeIds.has(c.id)).flatMap(c=>c.classIds||[]));
-                      // このスロットで何らかの変更（_removed=移動で消えた も含む）が触れている学級
-                      // → 基本時間割エントリが実際には表示されていない（移動済み・置換済み）ため空きとみなす
-                      const overriddenCidsAtSlot=new Set((saveRef.current?.changes||changes).filter(c=>c.date===dt&&c.period===p&&!excludeIds.has(c.id)).flatMap(c=>c.classIds||[]));
-                      const baseCidsAtSlot=new Set(base.filter(b=>b.day===patD&&b.period===patP&&!b.isBlocked&&!excludeIds.has(b.id)&&abOk2(b)&&!(b.classIds||[]).some(cid=>overriddenCidsAtSlot.has(cid))).flatMap(b=>b.classIds||[]));
-                      // ── 移動元スロットでは主役の学級・先生を占有から差し引く（IDズレに強い穴あけ）──
-                      // 主役が抜けるとそのスロットは主役の学級ぶん空くため、ここでは占有とみなさない。
+                      // 【v8_7_84】その時間にある授業は lessonsAtOf で数える（以前は、出張・行事の印でも基本時間割の授業を隠していた）
                       const isSrcSlot=(dt===src.dc.date&&p===src.dc.period);
-                      if(isSrcSlot){
-                        (src.entry.classIds||[]).forEach(c=>{chgCidsAtSlot.delete(c);baseCidsAtSlot.delete(c);overriddenCidsAtSlot.delete(c);});
-                      }
+                      if(isSrcSlot&&sameAsSrc(e))return; // 【v8_7_86】主役と同じ授業を、主役の元の時間へ戻すだけの案は出さない
                       const srcMainTids=new Set(isSrcSlot?(src.entry.teacherIds||[]):[]);
-                      const classOk=![...eCids].some(cid=>chgCidsAtSlot.has(cid)||baseCidsAtSlot.has(cid));
+                      const srcMainCids=new Set(isSrcSlot?(src.entry.classIds||[]):[]);
+                      const Lhere=lessonsAtOf(saveRef.current||{},dt,p,{ab:abNow2,bIds:benchIds,ex:excludeIds});
+                      // 移動元スロットでは主役の学級・先生を占有から差し引く（主役が抜けると、主役の学級ぶん空く。IDズレに強い穴あけ）
+                      const classOk=![...eCids].some(cid=>!srcMainCids.has(cid)&&Lhere.some(o=>(o.classIds||[]).includes(cid)))
+                        &&clsFreeOf(saveRef.current||{},e,dt,p); // 【v8_7_84】学級の行事の時間には入れない
                       const teacherOk=![...eTids].some(tid=>{
                         // 【v8_7_46】その時間に出張・欠課（isBlocked）や会議がある先生は入れない
-                        //   （移動元が出張の時間だと、出張の先生の授業をそこへ戻す案が「空きスロット」に出ていた）
                         if((saveRef.current?.changes||changes).some(c=>c.date===dt&&c.period===p&&c.isBlocked&&!c._removed&&(c.teacherIds||[]).includes(tid)))return true;
                         if((saveRef.current?.meetings||[]).some(m=>m.day===dow&&m.period===p&&(m.teacherIds||[]).includes(tid)))return true;
-                        // 移動元スロットでは主役の先生は抜けるので占有から除外
                         if(srcMainTids.has(tid))return false;
-                        // changes で既に担当している授業がある
-                        if((saveRef.current?.changes||changes).some(c=>c.date===dt&&c.period===p&&(c.teacherIds||[]).includes(tid)&&!c._removed&&!c.isBlocked&&!excludeIds.has(c.id)))return true;
-                        // base で別の授業を持っている（changesで上書き／移動済みでないもの・当該A/B週に表示されるもの）
-                        if(base.some(b=>b.day===patD&&b.period===patP&&(b.teacherIds||[]).includes(tid)&&!b.isBlocked&&!excludeIds.has(b.id)&&abOk2(b)&&!(b.classIds||[]).some(cid=>overriddenCidsAtSlot.has(cid))&&!(isSrcSlot&&(b.teacherIds||[]).every(t=>srcMainTids.has(t))&&(b.classIds||[]).every(c=>(src.entry.classIds||[]).includes(c)))))return true;
+                        if(Lhere.some(o=>(o.teacherIds||[]).includes(tid)&&!(isSrcSlot&&(o.teacherIds||[]).every(t=>srcMainTids.has(t))&&(o.classIds||[]).every(c=>srcMainCids.has(c)))))return true;
                         // 不在設定チェック（先生の不在は実際の曜日・時限で判定）
                         const t=currentTeachersSnap.find(x=>x.id===tid);
                         return t&&!isSlotAvailable(t,dow,p,dt,teacherDateOverrides);
@@ -3490,7 +3773,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                 if(!dateModeRef.current){
                   const __b2=saveRef.current?.base||base;
                   const abNow3=abWeekNowRef.current;
-                  const abOk3=b=>!b.altWeek||!abNow3||b.altWeek===abNow3;
+                  const abOk3=b=>abWeekOk(b,abNow3);
                   const dateOvBad=(tids,d,p)=>[...tids].some(tid=>teacherDateOverrides&&Object.entries(teacherDateOverrides).some(([dt,ov])=>ov[tid]&&dowOf(dt)===d&&ov[tid][p]===false));
                   const directSet=new Set(slots.map(s=>`${s.day}-${s.period}`));
                   (ALLD||[]).forEach(d=>{
@@ -3504,8 +3787,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                       if(hasSlotConflict.current([...eTids],d,p))return;
                       if(dateOvBad(eTids,d,p))return;
                       // この枠でeと衝突する駒（学級または先生の重なり）を収集
-                      const blockers=__b2.filter(b=>b.day===d&&b.period===p&&!b.isBlocked&&!excludeIds.has(b.id)&&!benchIds.has(b.id)&&abOk3(b)
-                        &&((b.classIds||[]).some(cid=>eCids.has(cid))||(b.teacherIds||[]).some(tid=>eTids.has(tid))));
+                      const blockers=baseLessonsOf(__b2,d,p,{ab:abNow3,ex:excludeIds,bIds:benchIds}) // 【v8_7_85】
+                        .filter(b=>(b.classIds||[]).some(cid=>eCids.has(cid))||(b.teacherIds||[]).some(tid=>eTids.has(tid)));
                       if(blockers.length!==1)return; // 塞いでいる駒が1つだけの場合のみ
                       const c=blockers[0];
                       if(c.altWeek||c.linkGroup)return; // A/B週・連動コマはどかさない（安全のため）
@@ -3526,8 +3809,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                           if(d2===d&&p2===p)continue;
                           if(d2===c.day&&p2===c.period)continue;
                           if(d2===tgt.dc.day&&p2===tgt.dc.period)continue;
-                          if([...cCids].some(cid=>__b2.some(b=>b.day===d2&&b.period===p2&&(b.classIds||[]).includes(cid)&&!b.isBlocked&&!exclude2.has(b.id)&&!benchIds.has(b.id)&&abOk3(b))))continue;
-                          if([...cTids].some(tid=>__b2.some(b=>b.day===d2&&b.period===p2&&(b.teacherIds||[]).includes(tid)&&!b.isBlocked&&!exclude2.has(b.id)&&!benchIds.has(b.id)&&abOk3(b))))continue;
+                          const L2=baseLessonsOf(__b2,d2,p2,{ab:abNow3,ex:exclude2,bIds:benchIds}); // 【v8_7_85】
+                          if(L2.some(b=>(b.classIds||[]).some(cid=>cCids.has(cid))||(b.teacherIds||[]).some(tid=>cTids.has(tid))))continue;
                           if(hasSlotConflict.current([...cTids],d2,p2))continue;
                           if(dateOvBad(cTids,d2,p2))continue;
                           relocs.push({day:d2,period:p2});
@@ -3548,7 +3831,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                   const CHAIN_DEPTH=3; // 変位の最大段数（e→c1→c2→c3 まで＝最大3手の玉突き）。
                   const curDates2=datesRef.current||[]; // 【v8_7_11】深掘り探索も今週を見る
                   const abNow4=abWeekNowRef.current;
-                  const abOk4=b=>!b.altWeek||!abNow4||b.altWeek===abNow4;
+                  const abOk4=b=>abWeekOk(b,abNow4);
                   // 基本モードと同様、最新の base/changes（saveRef）を参照する。
                   // クロージャに捕まえた古い base を使うと、既に消えた駒（孤児）を拾ってしまうため。
                   const baseE=saveRef.current?.base||base;
@@ -3557,23 +3840,9 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                   const patDayOf2=(date,pp)=>{const pt=patFor2(date);return pt?.periods?.[String(pp)]?.day||pt?.useDay||dowOf(date);};
                   const patPerOf2=(date,pp)=>{const pt=patFor2(date);const v=pt?.periods?.[String(pp)]?.period;return v!=null?v:pp;};
                   // 仮想位置 posMap(id->{date,period}) を考慮した占有エントリ取得
-                  const occAtV=(dt,pp,posMap,exSet)=>{
-                    const patD=patDayOf2(dt,pp),patP=patPerOf2(dt,pp);
-                    const overridden=new Set(changesE.filter(c=>c.date===dt&&c.period===pp&&!exSet.has(c.id)&&!posMap[c.id]).flatMap(c=>c.classIds||[]));
-                    const res=[];
-                    for(const c of changesE){
-                      if(c._removed||c.isBlocked||exSet.has(c.id))continue;
-                      const v=posMap[c.id];const cd=v?v.date:c.date;const cp=v?v.period:c.period;
-                      if(cd===dt&&cp===pp)res.push(c);
-                    }
-                    for(const b of baseE){
-                      if(b.isBlocked||exSet.has(b.id)||!abOk4(b))continue;
-                      const v=posMap[b.id];
-                      if(v){if(v.date===dt&&v.period===pp)res.push(b);}
-                      else{if(b.day===patD&&b.period===patP&&!(b.classIds||[]).some(cid=>overridden.has(cid)))res.push(b);}
-                    }
-                    return res;
-                  };
+                  // 【v8_7_84】仮の位置 posMap(id->{date,period}) を考慮した、その時間にある授業。数え方は lessonsAtOf（表と同じ）
+                  const _svV=saveRef.current||{},_byIdV=byIdOf(_svV);
+                  const occAtV=(dt,pp,posMap,exSet)=>lessonsAtOf(_svV,dt,pp,{ab:abNow4,ex:exSet,pos:posMap,byId:_byIdV});
                   const meetingsL=saveRef.current?.meetings||meetings||[];
                   // 先生が会議中の枠には置けない（会議は授業と別データで、占有判定に含まれないため明示チェック）
                   const tHasMeeting=(tid,dt,pp)=>meetingsL.some(m=>m.day===dowOf(dt)&&m.period===pp&&(m.teacherIds||[]).includes(tid));
@@ -3581,6 +3850,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                   // piece を (dt,pp) に置けるか。置けるが塞ぐ駒が1つなら blockers に返す
                   const tryPlace=(piece,dt,pp,posMap)=>{
                     if(!tOkAt(piece,dt,pp))return null;
+                    if(!clsFreeOf(_svV,piece,dt,pp))return null; // 【v8_7_84】学級の行事の時間には入れない
                     // 占有判定は piece 自身のみ除外（他の駒・主役・移動済みの駒は新位置で数える）
                     const occ=occAtV(dt,pp,posMap,new Set([piece.id]));
                     const blockers=occ.filter(b=>(b.classIds||[]).some(cid=>(piece.classIds||[]).includes(cid))||(b.teacherIds||[]).some(tid=>(piece.teacherIds||[]).includes(tid)));
@@ -3740,13 +4010,10 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                   const sd=src.dc;
                   const remainsAtSrc=(cid)=>{
                     if(dateModeRef.current){
-                      // 週間: changes優先、無ければbase(パターン考慮は簡略にdow一致)
-                      const dow=dowOf(sd.date||"");
-                      const chg=(saveRef.current?.changes||changes).some(c=>c.date===sd.date&&c.period===sd.period&&!c._removed&&!c.isBlocked&&c.id!==src.entry.id&&(c.classIds||[]).includes(cid));
-                      if(chg)return true;
-                      return base.some(b=>!b.isBlocked&&!b._removed&&b.day===dow&&b.period===sd.period&&b.id!==src.entry.id&&(b.classIds||[]).includes(cid));
+                      // 【v8_7_84】日課変更：lessonsAtOf で数える（日課パターン・元の授業を隠す印も見る）
+                      return lessonsAtOf(saveRef.current||{},sd.date,sd.period,{ab:abWeekNowRef.current}).some(e=>e.id!==src.entry.id&&(e.classIds||[]).includes(cid));
                     }
-                    return base.some(b=>!b.isBlocked&&b.day===sd.day&&b.period===sd.period&&b.id!==src.entry.id&&(b.classIds||[]).includes(cid));
+                    return baseLessonsOf(base,sd.day,sd.period,{bIds:benchIds}).some(b=>b.id!==src.entry.id&&(b.classIds||[]).includes(cid)); // 【v8_7_85】
                   };
                   // 穴になる学級（主役の学級のうち、移動元に残らないもの）
                   const holeCids=[...srcCids].filter(cid=>!remainsAtSrc(cid));
@@ -3764,6 +4031,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                     const itemCids=new Set(item.entry.classIds||[]);
                     const fillsHole=holeCids.some(cid=>itemCids.has(cid));
                     item._holeSlot=fillsHole?holeSlot:null;
+                    item._holeAll={slot:holeSlot,cids:holeCids}; // 【v8_7_52】学級に授業の無い時間を作らない判定に使う
                     if(fillsHole){
                       (item.moveCandidates||[]).sort((a,b)=>{
                         const af=sameSlot(a,holeSlot)?0:1, bf=sameSlot(b,holeSlot)?0:1;
@@ -3960,7 +4228,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                     const sPatDay=dateModeRef.current&&sDate?getPatDay(sDate,src.dc.period):sDow;
                     const sPatPer=dateModeRef.current&&sDate?getPatPeriod(sDate,src.dc.period):src.dc.period;
                     const sChgCids=dateModeRef.current?new Set(_c.filter(c=>c.date===sDate&&c.period===src.dc.period&&!c._removed).flatMap(c=>c.classIds||[])):new Set();
-                    const baseAt=_b.filter(e=>e.day===sPatDay&&e.period===sPatPer&&!e.isBlocked&&!bIds.has(e.id)&&(!e.altWeek||!abWeekNowRef.current||e.altWeek===abWeekNowRef.current)&&![...(e.classIds||[])].some(cid=>sChgCids.has(cid)));
+                    const baseAt=_b.filter(e=>e.day===sPatDay&&e.period===sPatPer&&!e.isBlocked&&!bIds.has(e.id)&&abWeekOk(e,abWeekNowRef.current)&&![...(e.classIds||[])].some(cid=>sChgCids.has(cid)));
                     const chgAt=dateModeRef.current?_c.filter(c=>c.date===sDate&&c.period===src.dc.period&&!c._removed&&!c.isBlocked):[];
                     const atSrc=[...chgAt,...baseAt].filter((e,i,a)=>a.findIndex(x=>x.id===e.id)===i);
                     const tTids=new Set(tgtEntry.teacherIds||[]),tCids=new Set(tgtEntry.classIds||[]);
@@ -4084,7 +4352,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     const seen=new Set();const list=[];
     base.forEach(b=>{
       if(b.isBlocked)return;
-      if(b.altWeek&&abWeekNow&&b.altWeek!==abWeekNow)return; // 今週に出ないA/Bコマ
+      if(!abWeekOk(b,abWeekNow))return; // 今週に出ないA/Bコマ
       const date=dateByDow[b.day];if(!date)return; // 今週にその曜日が無い（土日なし等）
       const benched=bIds.has(b.id);
       (b.classIds||[]).forEach(cid=>{
@@ -4118,6 +4386,19 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   };
   const wkChg=changes.filter(c=>dates.includes(c.date)).length;
 
+  // 【v8_7_72】ドラッグ中のマスの「色」と「判定の文字」。CellTD（学級別）と MultiCell（授業者別・授業者一覧）に同じ記述が2つずつあり、
+  //   片方だけ直す事故のもとだったので、1か所にまとめた（中身は同じ）。
+  // 【v8_7_66】置けないマス（重複）は薄く、置けるマス（緑・黄・オレンジ）は少し濃く。色の種類は同じ
+  const dragBg=da=>(
+    da.type==="src"?"#BFDBFE":da.type==="empty"?"#BBF7D0":
+    da.type==="swap"?"#FEF08A":da.type==="rotate"?"#DDD6FE":da.type==="fixable"?"#FED7AA":da.type==="chain"?"#EDE9FE":da.type==="conflict"?"#FEF2F2":da.type==="linkwarn"?"#FEF3C7":da.type==="linkswap"?"#ECFEFF":"#F3F4F6"
+  );
+  const dragKindLabel=da=>(
+    <div style={{fontSize:9,fontWeight:700,marginBottom:1,
+    color:da.type==="conflict"?"#DC2626":da.type==="empty"?"#16A34A":da.type==="swap"?"#92400E":da.type==="rotate"?"#5B21B6":da.type==="fixable"?"#C2410C":da.type==="chain"?"#6D28D9":da.type==="linkwarn"?"#B45309":da.type==="linkswap"?"#0E7490":"#9CA3AF"}}>
+    {da.type==="empty"?"✓ 空き":da.type==="swap"?`⇄ ${da.swapSubject}`:da.type==="rotate"?`🔄 3コマ回転`:da.type==="fixable"?`🧩 どかして解消`:da.type==="chain"?`🔄 ${da.chainSubject||""}`:da.type==="conflict"?(da.unavailTids?.length>0?`🚫 不在`:da.conflictClasses?.length>0?`⚠ ${da.conflictClasses.map(c=>cn(c)).join("・")}重複`:"⚠ 先生重複"):da.type==="linkwarn"?`🔗⚠ ${da.linkNames}`:da.type==="linkswap"?`🔗↩ ${da.blockerNames}`:"🚫"}
+    </div>
+  );
   const CellTD=({entry,conflict,onClick,hk,dc,baseEntry,periodPatternPicker,setPeriodPatternPicker,dayPatterns,setPeriodPat,clearPeriodPat,closeModal,isConflictPulse})=>{
     cellDataRef.current[hk]={entry,dc,onClick};
     const isBlk=entry?.isBlocked;
@@ -4178,8 +4459,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           border:conflict?"2px solid #EF4444":"1px solid #E2E8F0",
           borderLeft:isBlk?"3px solid #6B7280":entry?._ch?`3px solid ${entry.isSubst?"#EF4444":"#F59E0B"}`:"1px solid #E2E8F0",
           background:isDragging&&da?(
-            da.type==="src"?"#BFDBFE":da.type==="empty"?"#DCFCE7":
-            da.type==="swap"?"#FEF9C3":da.type==="rotate"?"#DDD6FE":da.type==="fixable"?"#FFEDD5":da.type==="chain"?"#EDE9FE":da.type==="conflict"?"#FEE2E2":da.type==="linkwarn"?"#FEF3C7":da.type==="linkswap"?"#ECFEFF":"#F3F4F6"
+            dragBg(da)
           ):(isBlk?gc(origBase?.subject||"")+"cc":entry?gc(entry.subject):"#FAFBFC"),
           cursor:entry&&!isBlk?"grab":"default",userSelect:"none",
           transition:isDragging?"background 0.08s":"all 0.12s",
@@ -4188,24 +4468,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         {conflict&&!isDragging&&<div title="重複しています" style={{position:"absolute",top:2,right:2,fontSize:10,fontWeight:800,color:"#DC2626",zIndex:6,lineHeight:1,background:"rgba(255,255,255,0.9)",borderRadius:3,padding:"1px 2px"}}>⚠</div>}
         <div style={{padding:"4px 5px",height:"100%",boxSizing:"border-box",position:"relative"}}>
         {isDragging&&<CostBadge da={da}/>}
-        {isDragging&&da&&da.type!=="src"&&(
-          <div style={{fontSize:9,fontWeight:700,marginBottom:1,
-            color:da.type==="conflict"?"#DC2626":da.type==="empty"?"#16A34A":da.type==="swap"?"#92400E":da.type==="rotate"?"#5B21B6":da.type==="fixable"?"#C2410C":da.type==="chain"?"#6D28D9":da.type==="linkwarn"?"#B45309":da.type==="linkswap"?"#0E7490":"#9CA3AF"}}>
-            {da.type==="empty"?"✓ 空き":da.type==="swap"?`⇄ ${da.swapSubject}`:da.type==="rotate"?`🔄 3コマ回転`:da.type==="fixable"?`🧩 どかして解消`:da.type==="chain"?`🔄 ${da.chainSubject||""}`:da.type==="conflict"?(da.unavailTids?.length>0?`🚫 不在`:da.conflictClasses?.length>0?`⚠ ${da.conflictClasses.map(c=>cn(c)).join("・")}重複`:"⚠ 先生重複"):da.type==="linkwarn"?`🔗⚠ ${da.linkNames}`:da.type==="linkswap"?`🔗↩ ${da.blockerNames}`:"🚫"}
-          </div>
-        )}
-        {isDragHov&&da&&(
-          <div style={{position:"absolute",bottom:"calc(100% + 4px)",left:"50%",transform:"translateX(-50%)",
-            background:da.type==="conflict"?"#7F1D1D":da.type==="linkwarn"?"#92400E":da.type==="linkswap"?"#0E7490":da.type==="empty"?"#14532D":da.type==="rotate"?"#5B21B6":da.type==="fixable"?"#9A3412":"#1E3A5F",
-            color:"white",borderRadius:6,padding:"5px 10px",fontSize:11,whiteSpace:"nowrap",
-            zIndex:200,boxShadow:"0 4px 12px rgba(0,0,0,0.25)",pointerEvents:"none"}}>
-            {da.type==="empty"&&"✓ ここへ移動（空きコマ）"}
-            {da.type==="swap"&&`⇄ ${da.swapSubject}（${(da.swapClasses||[]).map(c=>cn(c)).join("・")}）と入れ替え（2コマ変更）`}{da.type==="rotate"&&(da.rotateVia?`🔄 ${da.rotateSubject}と重なります → ${da.rotateSubject}を別の枠へどかす3コマ回転で解決できます（${da.rotateCount}案・3コマ変更）`:`🔄 ${da.rotateSubject}と1対1で入れ替えると重複します → 3コマ回転なら解決できます（${da.rotateCount}案・3コマ変更）`)}{da.type==="chain"&&`🔄 ${da.chainSubject} と3コマ回転候補`}{da.type==="fixable"&&`🧩 ${da.fixNames}と重なります → ${da.fixNames}を別の時間へどかせば解消できます（落とすと重複解消パネル・${da.fixCost}コマ変更）`}
-            {da.type==="conflict"&&(da.meetingTids?.length>0?`📋 ${da.meetingTids.map(tid=>tn(tid)).join("・")}先生はこの時限に会議があります`:da.unavailTids?.length>0?`🚫 ${da.unavailTids.map(tid=>tn(tid)).join("・")}先生はこの時限に不在です`:da.conflictClasses?.length>0?`⚠ ${da.conflictClasses.map(c=>cn(c)).join("・")}が重複します`:"⚠ 先生が重複します")}{fixTarget(da)&&(da.fixNone?"（すぐ使えるどかし先は見つかりません。落とすとパネルで探せます）":"（止めると解消できるか調べます）")}
-            {da.type==="blocked"&&"🚫 空きコマには移動できません"}
-            {da.type==="linkwarn"&&`🔗⚠ 連動中の「${da.linkNames}」の移動先も塞がっています → ドロップするとリンクが外れます`}{da.type==="linkswap"&&`🔗↩ ${da.blockerNames}を${da.srcDay}曜${da.srcPeriod}限に退かして連動移動できます`}
-          </div>
-        )}
+        {isDragging&&da&&da.type!=="src"&&dragKindLabel(da)}
         {dateMode&&!isDragging&&(
           <div style={{position:"absolute",top:2,right:2,zIndex:10,display:"flex",gap:2}}
             onPointerDown={e=>{e.stopPropagation();e.preventDefault();}}
@@ -4222,6 +4485,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                   isClassView:!!dc.matchCid,
                   x:rect.right+4,y:rect.top});
               }}
+              title={dc.matchCid?"この時間の空き（欠課・出張・行事など）を設定する":(isBlk?"出張を取り消す":"この時間を出張にする")} /* 【v8_7_55】印だけでは分からないので、乗せたときに言葉を出す */
               style={{background:isBlk?"#6B7280":"#374151",color:"white",borderRadius:4,padding:"1px 5px",fontSize:10,cursor:"pointer",lineHeight:"18px",
                 opacity:isBlk?0.85:hov===hk?1:0.2,
                 transition:"opacity 0.15s"}}>
@@ -4231,7 +4495,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         )}
         {isDragSrc&&<div style={{fontSize:9,color:"#1D4ED8",fontWeight:700,textAlign:"center",marginBottom:1}}>✦ ドラッグ中</div>}
         {isBlk?(
-          <div style={{fontSize:10,lineHeight:1.35}}>
+          <div style={{fontSize:10,lineHeight:1.35,paddingRight:dateMode?26:0}}> {/* 【v8_7_64】同上（学級別ビュー） */}
             {origBase?(
               <div style={{opacity:0.45,marginBottom:2}}>
                 <div style={{fontWeight:700,fontSize:13,color:"#1E293B",textDecoration:"line-through"}}>{origBase.subject}</div>
@@ -4281,7 +4545,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     );
   };
 
-  const MultiCell=({entries,conflict,onClick,hk,dc,periodPatternPicker,setPeriodPatternPicker,dayPatterns,setPeriodPat,clearPeriodPat,closeModal,meetingCellMap,isConflictPulse})=>{
+  const MultiCell=({entries,conflict,onClick,hk,dc,periodPatternPicker,setPeriodPatternPicker,dayPatterns,setPeriodPat,clearPeriodPat,closeModal,meetingCellMap,isConflictPulse,compact})=>{
     cellDataRef.current[hk]={entry:entries[0]||null,dc,onClick};
     const first=entries[0];
     const isDragSrc=dragVisual?.srcHk===hk;
@@ -4313,15 +4577,15 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           // 【v8_7_13】このスロットで「待機/別時限へ振替済み」の学級（自分宛 _removed）を集める。
           //   これらは元授業がもうここに無いので、見え消し（灰色表示）から外す。
           //   ＝「灰色あり＝まだここに居る／灰色なし＝振替済み」で区別できるようにする。
-          const movedAwayCids=new Set(changes.filter(c=>{
+          const movedAwayCids=new Set(chgAtSlot(dc.date,dc.period).filter(c=>{
             if(c.date!==dc.date||c.period!==dc.period||!c._removed)return false;
             const tIds=c.teacherIds||[];
             return dc.matchTid?(tIds.length===0||tIds.includes(dc.matchTid)):true;
           }).flatMap(c=>c.classIds||[]));
           // 【v8_7_15】このスロットに補欠(isSubst)が立っている学級は、見え消しの代わりに
           //   「補欠依頼済み」を出す（別の先生が受け持つので、実施される）。
-          const substChgs=changes.filter(c=>!c._removed&&c.isSubst&&c.date===dc.date&&c.period===dc.period);
-          const fromBase=base.filter(b=>b.day===oDay&&b.period===oPer&&(
+          const substChgs=chgAtSlot(dc.date,dc.period).filter(c=>!c._removed&&c.isSubst&&c.date===dc.date&&c.period===dc.period);
+          const fromBase=baseAtSlot(oDay,oPer).filter(b=>b.day===oDay&&b.period===oPer&&(
             dc.matchTid?(b.teacherIds||[]).includes(dc.matchTid)
             :dc.matchCid&&(b.classIds||[]).includes(dc.matchCid)
           )&&!(b.classIds||[]).some(cid=>movedAwayCids.has(cid))).map(b=>{
@@ -4376,15 +4640,14 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         }}
         onMouseEnter={()=>!isDragging&&setHov(hk)}
         onMouseLeave={()=>setHov(null)}
-        className={isTargetPulse?"candidate-target-pulse":isConflictPulse?"conflict-pulse":undefined} style={{padding:0,minWidth:90,height:68,verticalAlign:"top",
+        className={isTargetPulse?"candidate-target-pulse":isConflictPulse?"conflict-pulse":undefined} style={{padding:0,minWidth:compact?76:90,height:compact?56:68,verticalAlign:"top",
           opacity:isDragSrc?0.35:isDragging&&da?.type==="blocked"?0.5:1,
           outline:isDragHov?(da?.type==="conflict"?"3px solid #EF4444":da?.type==="blocked"?"3px solid #9CA3AF":da?.type==="linkwarn"?"3px solid #F59E0B":da?.type==="linkswap"?"3px solid #06B6D4":da?.type==="rotate"?"3px solid #7C3AED":da?.type==="fixable"?"3px solid #EA580C":"3px solid #22C55E"):isRecentMoved?"4px solid #10B981":conflict?"3px solid #EF4444":isLastEdited?"3px solid #6366F1":"none",
           outlineOffset:"-2px",
           border:conflict?"2px solid #EF4444":"1px solid #E2E8F0",
           borderLeft:isBlk?"3px solid #9CA3AF":meetingBorderColor?`3px solid ${meetingBorderColor}`:first?._ch?`3px solid ${first.isSubst?"#EF4444":"#F59E0B"}`:"1px solid #E2E8F0",
           background:isDragging&&da?(
-            da.type==="src"?"#BFDBFE":da.type==="empty"?"#DCFCE7":
-            da.type==="swap"?"#FEF9C3":da.type==="rotate"?"#DDD6FE":da.type==="fixable"?"#FFEDD5":da.type==="chain"?"#EDE9FE":da.type==="conflict"?"#FEE2E2":da.type==="linkwarn"?"#FEF3C7":da.type==="linkswap"?"#ECFEFF":"#F3F4F6"
+            dragBg(da)
           ):(isBlk?gc(origBases[0]?.subject||"")+"cc":first?gc(first.subject):tchAbsent?"#F9FAFB":"#FAFBFC"),
           cursor:first&&!isBlk&&!tchAbsent?"grab":"default",userSelect:"none",
           transition:isDragging?"background 0.08s":"all 0.12s",position:"relative"}}>
@@ -4392,24 +4655,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         {conflict&&!isDragging&&<div title="重複しています" style={{position:"absolute",top:2,right:2,fontSize:10,fontWeight:800,color:"#DC2626",zIndex:6,lineHeight:1,background:"rgba(255,255,255,0.9)",borderRadius:3,padding:"1px 2px"}}>⚠</div>}
         <div style={{padding:"4px 5px",height:"100%",boxSizing:"border-box",position:"relative"}}>
         {isDragging&&<CostBadge da={da}/>}
-        {isDragging&&da&&da.type!=="src"&&(
-          <div style={{fontSize:9,fontWeight:700,marginBottom:1,
-            color:da.type==="conflict"?"#DC2626":da.type==="empty"?"#16A34A":da.type==="swap"?"#92400E":da.type==="rotate"?"#5B21B6":da.type==="fixable"?"#C2410C":da.type==="chain"?"#6D28D9":da.type==="linkwarn"?"#B45309":da.type==="linkswap"?"#0E7490":"#9CA3AF"}}>
-            {da.type==="empty"?"✓ 空き":da.type==="swap"?`⇄ ${da.swapSubject}`:da.type==="rotate"?`🔄 3コマ回転`:da.type==="fixable"?`🧩 どかして解消`:da.type==="chain"?`🔄 ${da.chainSubject||""}`:da.type==="conflict"?(da.unavailTids?.length>0?`🚫 不在`:da.conflictClasses?.length>0?`⚠ ${da.conflictClasses.map(c=>cn(c)).join("・")}重複`:"⚠ 先生重複"):da.type==="linkwarn"?`🔗⚠ ${da.linkNames}`:da.type==="linkswap"?`🔗↩ ${da.blockerNames}`:"🚫"}
-          </div>
-        )}
-        {isDragHov&&da&&(
-          <div style={{position:"absolute",bottom:"calc(100% + 4px)",left:"50%",transform:"translateX(-50%)",
-            background:da.type==="conflict"?"#7F1D1D":da.type==="linkwarn"?"#92400E":da.type==="linkswap"?"#0E7490":da.type==="empty"?"#14532D":da.type==="rotate"?"#5B21B6":da.type==="fixable"?"#9A3412":"#1E3A5F",
-            color:"white",borderRadius:6,padding:"5px 10px",fontSize:11,whiteSpace:"nowrap",
-            zIndex:200,boxShadow:"0 4px 12px rgba(0,0,0,0.25)",pointerEvents:"none"}}>
-            {da.type==="empty"&&"✓ ここへ移動（空きコマ）"}
-            {da.type==="swap"&&`⇄ ${da.swapSubject}（${(da.swapClasses||[]).map(c=>cn(c)).join("・")}）と入れ替え（2コマ変更）`}{da.type==="rotate"&&(da.rotateVia?`🔄 ${da.rotateSubject}と重なります → ${da.rotateSubject}を別の枠へどかす3コマ回転で解決できます（${da.rotateCount}案・3コマ変更）`:`🔄 ${da.rotateSubject}と1対1で入れ替えると重複します → 3コマ回転なら解決できます（${da.rotateCount}案・3コマ変更）`)}{da.type==="chain"&&`🔄 ${da.chainSubject} と3コマ回転候補`}{da.type==="fixable"&&`🧩 ${da.fixNames}と重なります → ${da.fixNames}を別の時間へどかせば解消できます（落とすと重複解消パネル・${da.fixCost}コマ変更）`}
-            {da.type==="conflict"&&(da.meetingTids?.length>0?`📋 ${da.meetingTids.map(tid=>tn(tid)).join("・")}先生はこの時限に会議があります`:da.unavailTids?.length>0?`🚫 ${da.unavailTids.map(tid=>tn(tid)).join("・")}先生はこの時限に不在です`:da.conflictClasses?.length>0?`⚠ ${da.conflictClasses.map(c=>cn(c)).join("・")}が重複します`:"⚠ 先生が重複します")}{fixTarget(da)&&(da.fixNone?"（すぐ使えるどかし先は見つかりません。落とすとパネルで探せます）":"（止めると解消できるか調べます）")}
-            {da.type==="blocked"&&"🚫 空きコマには移動できません"}
-            {da.type==="linkwarn"&&`🔗⚠ 連動中の「${da.linkNames}」の移動先も塞がっています → ドロップするとリンクが外れます`}{da.type==="linkswap"&&`🔗↩ ${da.blockerNames}を${da.srcDay}曜${da.srcPeriod}限に退かして連動移動できます`}
-          </div>
-        )}
+        {isDragging&&da&&da.type!=="src"&&dragKindLabel(da)}
         {dateMode&&!isDragging&&(
           <div style={{position:"absolute",top:2,right:2,zIndex:10,display:"flex",gap:2}}
             onPointerDown={e=>{e.stopPropagation();e.preventDefault();}}
@@ -4426,6 +4672,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                   isClassView:!!dc.matchCid,
                   x:rect.right+4,y:rect.top});
               }}
+              title={dc.matchCid?"この時間の空き（欠課・出張・行事など）を設定する":(isBlk?"出張を取り消す":"この時間を出張にする")} /* 【v8_7_55】印だけでは分からないので、乗せたときに言葉を出す */
               style={{background:isBlk?"#6B7280":"#374151",color:"white",borderRadius:4,padding:"1px 5px",fontSize:10,cursor:"pointer",lineHeight:"18px",
                 opacity:isBlk?0.85:hov===hk?1:0.25,
                 transition:"opacity 0.15s"}}>
@@ -4436,7 +4683,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         {showPicker&&null}
         {isDragSrc&&<div style={{fontSize:9,color:"#1D4ED8",fontWeight:700,textAlign:"center",marginBottom:1}}>✦ ドラッグ中</div>}
         {isBlk?(
-          <div style={{fontSize:10,lineHeight:1.3}}>
+          <div style={{fontSize:10,lineHeight:1.3,paddingRight:dateMode?26:0}}> {/* 【v8_7_64】右上のボタン（✏️）の下に文字がもぐらないよう、右を空ける（補欠の先生の名前が隠れていた） */}
             {origBases.map((b,i)=>(
               b._subst?(
                 // 【v8_7_15】補欠依頼済み：別の先生が受け持つので実施される＝見え消しにしない
@@ -4495,12 +4742,15 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                     ...(entries.length>1?{position:"relative",background:"rgba(59,130,246,0.06)",border:"1px solid rgba(59,130,246,0.25)",borderRadius:3,padding:"2px 12px 2px 4px",marginBottom:2}:{})}}>
                   {entries.length>1&&<span title="ドラッグして移動" style={{position:"absolute",top:1,right:2,color:"#94A3B8",fontSize:10,lineHeight:1,cursor:"grab"}}>⠿</span>}
                   {e._ch&&<span style={{background:e.isSubst?"#FEE2E2":"#FEF3C7",color:e.isSubst?"#DC2626":"#B45309",fontSize:9,padding:"0 3px",borderRadius:2,fontWeight:700,marginRight:2}}>{e.isSubst?"補欠":"変更"}</span>}
-                  <span style={{fontWeight:700,color:"#1E293B"}}>{e.subject}</span>
+                  <span style={{fontWeight:700,fontSize:13,color:"#1E293B"}}>{e.subject}</span>{/* 【v8_7_68】教科の文字を学級別ビューと同じ大きさ（13px）に。以前は10px */}
                   {e.altWeek&&!dateMode&&<span style={{fontSize:7,fontWeight:700,padding:"0 2px",borderRadius:2,marginLeft:2,
                     background:e.altWeek==="A"?"#DBEAFE":"#FEF3C7",
                     color:e.altWeek==="A"?"#1D4ED8":"#B45309"}}>
                     {e.altWeek}週
                   </span>}
+                  {/* 【v8_7_68】行の順を学級別ビューと同じにする：教科 → 学級 → 合同 → 連動（以前は連動が学級より上だった） */}
+                  <div style={{color:"#64748B"}}>{(e.classIds||[]).map(c=>cn(c)).join("・")}</div>
+                  {(e.classIds||[]).length>1&&<div style={{color:"#6366F1",fontSize:9}}>合同</div>}
                   {(e.linkGroup||resolveLinkGroup(e))&&(()=>{
                     const lg=e.linkGroup||resolveLinkGroup(e);
                     const ePartners=base.filter(b=>b.linkGroup===lg&&b.id!==e.id);
@@ -4514,8 +4764,6 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                       </div>
                     );
                   })()}
-                  <div style={{color:"#64748B"}}>{(e.classIds||[]).map(c=>cn(c)).join("・")}</div>
-                  {(e.classIds||[]).length>1&&<div style={{color:"#6366F1",fontSize:9}}>合同</div>}
                 </div>
               ))}
               {renderMtgChips()}
@@ -4567,7 +4815,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     const baseE=sv.base||[],changesE=sv.changes||[],teachersL=sv.teachers||[],meetingsL=sv.meetings||[],ovr=sv.teacherDateOverrides||[],ssCfg=sv.schoolSlots;
     const bIds=new Set((benchRef.current||[]).filter(Boolean).map(x=>x.id));
     const ab=abWeekNowRef.current;
-    const abOk=b=>!b.altWeek||!ab||b.altWeek===ab;
+    const abOk=b=>abWeekOk(b,ab);
     const usedSlotSet=new Set(baseE.filter(b=>b.day&&b.period).map(b=>`${b.day}-${b.period}`));
     const slotUsable=(d,pp)=>ssCfg?((ssCfg[d]||[]).includes(pp)):usedSlotSet.has(`${d}-${pp}`);
     const slots=[];
@@ -4585,14 +4833,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     if(!slotOf.has(Sk))return{cands:[],timeUp:false};
     // その時間の授業（インスタンス：日課パターンで同じ授業が2か所に出ることがあるので、時間ごとに別扱い）
     const lessonsAt=x=>{
-      if(!dm)return baseE.filter(b=>b.day===x.day&&b.period===x.period&&!b.isBlocked&&!b._removed&&!bIds.has(b.id));
-      const chg=changesE.filter(c=>c.date===x.date&&c.period===x.period&&!c._removed&&!c.isBlocked&&c.subject);
-      const repl=new Set(chg.flatMap(c=>c.classIds||[]));
-      const rem=changesE.filter(c=>c.date===x.date&&c.period===x.period&&c._removed);
-      const bs=baseE.filter(b=>b.day===x.pd&&b.period===x.pq&&!b.isBlocked&&!bIds.has(b.id)&&(!b.altWeek||!x.ab||b.altWeek===x.ab)
-        &&!(b.classIds||[]).some(c=>repl.has(c))
-        &&!rem.some(r=>(r.classIds||[]).some(c=>(b.classIds||[]).includes(c))&&(!(r.teacherIds||[]).length||(r.teacherIds||[]).some(t=>(b.teacherIds||[]).includes(t)))));
-      return[...chg,...bs];
+      if(!dm)return baseLessonsOf(baseE,x.day,x.period,{bIds}); // 【v8_7_85】
+      return lessonsAtOf(sv,x.date,x.period,{ab:x.ab,bIds}); // 【v8_7_84】数え方を lessonsAtOf に1つにまとめた（週ごとのA/Bはスロットの ab）
     };
     const byHome=new Map();
     slots.forEach(x=>byHome.set(x.k,lessonsAt(x).map(e=>({key:`${e.id}@${x.k}`,e,home:x.k}))));
@@ -4602,7 +4844,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       if(dm)changesE.forEach(c=>{if(c.isBlocked&&!c._removed&&c.date===x.date&&c.period===x.period)(c.teacherIds||[]).forEach(t=>st.add(t));});
       baseE.forEach(b=>{if(b.isBlocked&&b.day===x.pd&&b.period===x.pq)(b.teacherIds||[]).forEach(t=>st.add(t));});
       blk.set(x.k,st);});
-    const tOk=(tids,k)=>{const x=slotOf.get(k);if(!x)return false;
+    const tOk=(tids,k,cids)=>{const x=slotOf.get(k);if(!x)return false;
+      if(cids&&dm&&!clsFreeOf(sv,{classIds:cids},x.date,x.period))return false; // 【v8_7_84】学級の行事の時間には入れない
       return(tids||[]).every(tid=>{
         if(blk.get(k).has(tid))return false;
         if(meetingsL.some(m=>m.day===x.day&&m.period===x.period&&(m.teacherIds||[]).includes(tid)))return false;
@@ -4631,10 +4874,10 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       if(over())return null;
       const from=where(pos,i);
       const noS=sameT(i);
-      for(const k of order){if(k===from||banned.has(k)||(noS&&k===Sk)||!tOk(i.e.teacherIds,k))continue;
+      for(const k of order){if(k===from||banned.has(k)||(noS&&k===Sk)||!tOk(i.e.teacherIds,k,i.e.classIds))continue;
         if(blockersOf(pos,i,k).length===0){const p2=new Map(pos);p2.set(i.key,k);return p2;}}
       if(d<=0)return null;
-      for(const k of order){if(k===from||banned.has(k)||(noS&&k===Sk)||!tOk(i.e.teacherIds,k))continue;
+      for(const k of order){if(k===from||banned.has(k)||(noS&&k===Sk)||!tOk(i.e.teacherIds,k,i.e.classIds))continue;
         const bl=blockersOf(pos,i,k);
         if(!(bl.length===1||(wide&&bl.length<=3)))continue;
         if(bl.some(c=>moved.has(c.key)||fixedI(c)))continue;
@@ -4648,7 +4891,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     };
     const solve=(Tk,d,wide)=>{
       const pieces=[A,...partners];
-      if(!pieces.every(i=>tOk(i.e.teacherIds,Tk)))return null;
+      if(!pieces.every(i=>tOk(i.e.teacherIds,Tk,i.e.classIds)))return null;
       let pos=new Map(pieces.map(i=>[i.key,Tk]));
       const moved=new Set(pieces.map(i=>i.key));
       const bl=[];pieces.forEach(i=>blockersOf(pos,i,Tk).forEach(o=>{if(!moved.has(o.key)&&!bl.some(z=>z.key===o.key))bl.push(o);}));
@@ -4685,7 +4928,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       const pieces=[A,...partners];
       why={total:targets.length,teacher:0,fixed:0,godo:0,other:0,godoNames:[]};
       targets.forEach(Tk=>{
-        if(!pieces.every(i=>tOk(i.e.teacherIds,Tk))){why.teacher++;return;}
+        if(!pieces.every(i=>tOk(i.e.teacherIds,Tk,i.e.classIds))){why.teacher++;return;}
         const pos=new Map(pieces.map(i=>[i.key,Tk]));
         const bl=[];pieces.forEach(i=>blockersOf(pos,i,Tk).forEach(o=>{if(!pieces.includes(o)&&!bl.includes(o))bl.push(o);}));
         if(bl.some(fixedI)){why.fixed++;return;}
@@ -4696,6 +4939,13 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     }
     return{cands,timeUp:over(),A:A.e,why,nextWeek:nxt};
   };
+  // 【v8_7_78】体験版だけ：自動の確認（tests/rules.cjs）から、いまのデータと「行き先を探す」の計算を呼べるようにする。
+  //   本番・Preview のログイン後の画面では作らない。読むだけで、データは変えない。
+  if(isDemo&&typeof window!=="undefined"){
+    window.__komanaviTest={state:()=>saveRef.current,destSearch,lessonsAtDate,linkSwapPlanDate,chain:(a,adc,b,bdc)=>computeChainRef.current?computeChainRef.current(a,adc,b,bdc):[],fix:(a,adc,tdc,items)=>panelFixRef.current?panelFixRef.current(a,adc,tdc,items):null,dates:()=>dates,dateMode:()=>dateMode,
+      addChanges:arr=>setChanges(p=>[...p,...arr]), // 【v8_7_80】速さの計測用：実データなみの件数の変更を足す（体験版なので保存されない）
+      slotOk:(t,dow,pp,date)=>isSlotAvailable(t,dow,pp,date,teacherDateOverrides)};
+  }
   // 編集画面の「🧭 行き先を探す」：右のパネルを開いて探す（表示してから計算するので「探しています…」が先に出る）
   const openDestFinder=(m)=>{
     if(!m)return;
@@ -4703,7 +4953,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     const target={entry:en,from:{date:m.date||null,day:m.date?dowOf(m.date):m.day,period:m.period},
       tids:en?.isBlocked?(en.teacherIds||[]):[]};
     setModal(null);setChainModal(null);
-    setDestPanel({target,cands:[],searching:true});
+    setDestPanel({target,cands:[],searching:true,srcModal:m}); // 【v8_7_62】srcModal：行き先が無いとき「補欠の先生を探す」で、同じマスの小窓を開き直すため
     setTimeout(()=>{
       let r={cands:[],timeUp:false};
       try{
@@ -4762,19 +5012,9 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   const substStatus=(date,period,ignoreIds=[])=>{
     if(!date||!period)return[];
     const dow=dowOf(date),patD=getPatDay(date,period),patP=getPatPeriod(date,period);
-    const abOk=b=>!b.altWeek||!abWeekNow||b.altWeek===abWeekNow;
+    const abOk=b=>abWeekOk(b,abWeekNow);
     const ign=new Set(ignoreIds);
-    const lessonsAt=(dt,pp)=>{
-      const pd=getPatDay(dt,pp),pq=getPatPeriod(dt,pp);
-      const chg=changes.filter(c=>c.date===dt&&c.period===pp&&!c._removed&&!c.isBlocked&&c.subject&&!ign.has(c.id));
-      const repl=new Set(chg.flatMap(c=>c.classIds||[]));         // 変更の授業が入った学級は、基本時間割の授業が隠れる
-      const rem=changes.filter(c=>c.date===dt&&c.period===pp&&c._removed); // 別の時間へ動かした（元の授業を隠す印）
-      const bs=base.filter(b=>b.day===pd&&b.period===pq&&!b.isBlocked&&abOk(b)
-        &&!(b.classIds||[]).some(c=>repl.has(c))
-        &&!rem.some(r=>(r.classIds||[]).some(c=>(b.classIds||[]).includes(c))
-          &&(!(r.teacherIds||[]).length||(r.teacherIds||[]).some(t=>(b.teacherIds||[]).includes(t)))));
-      return[...chg,...bs];
-    };
+    const lessonsAt=(dt,pp)=>lessonsAtDate(dt,pp,ign); // 【v8_7_72】「その日・その時限にある授業」の数え方は lessonsAtDate に1つにまとめた
     const at=lessonsAt(date,period);
     const blk=[...changes.filter(c=>c.date===date&&c.period===period&&c.isBlocked&&!c._removed),
       ...base.filter(b=>b.day===patD&&b.period===patP&&b.isBlocked)];
@@ -4787,11 +5027,24 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       if(b)reasons.push(b.note||"出張・欠課");
       if(!isSlotAvailable(t,dow,period,date,teacherDateOverrides))reasons.push("勤務外");
       const dayCount=day.filter(x=>x.ls.some(e=>(e.teacherIds||[]).includes(t.id))).length;
-      return{tid:t.id,free:reasons.length===0,reasons,dayCount};
+      // 【v8_7_74】その日の、この先生の時間割（時限ごと：授業・会議・出張など・勤務外）。補欠の一覧で、選ぶ前に確かめられるようにする
+      const daySched=day.map(x=>{
+        const ls=x.ls.filter(e=>(e.teacherIds||[]).includes(t.id));
+        if(ls.length)return{pp:x.pp,kind:"lesson",subject:ls[0].subject||"",label:ls.map(e=>`${e.subject||""}（${(e.classIds||[]).map(cn).join("・")}）`).join("／")};
+        const mt=meetings.find(m=>m.day===dow&&m.period===x.pp&&(m.teacherIds||[]).includes(t.id));
+        if(mt)return{pp:x.pp,kind:"meeting",label:`会議：${mt.name||"会議"}`};
+        const bk=[...changes.filter(c=>c.date===date&&c.period===x.pp&&c.isBlocked&&!c._removed),
+          ...base.filter(b=>b.day===getPatDay(date,x.pp)&&b.period===getPatPeriod(date,x.pp)&&b.isBlocked)].find(c=>(c.teacherIds||[]).includes(t.id));
+        if(bk)return{pp:x.pp,kind:"blocked",label:bk.note||"出張・欠課"};
+        if(!isSlotAvailable(t,dow,x.pp,date,teacherDateOverrides))return{pp:x.pp,kind:"off",label:"勤務外"};
+        return{pp:x.pp,kind:"free",label:"空き"};
+      });
+      return{tid:t.id,free:reasons.length===0,reasons,dayCount,daySched};
     });
   };
 
-  if(classParam&&dbLoaded) return(
+  if(classParam&&dbLoaded) return(<>
+    {nameLock&&<div style={{position:"fixed",bottom:8,left:"50%",transform:"translateX(-50%)",zIndex:600,background:"#FFFBEB",border:"1px solid #FCD34D",borderRadius:8,padding:"6px 12px",fontSize:12,color:"#92400E",boxShadow:"0 2px 8px rgba(0,0,0,0.15)"}}>先生の名前を表示するには、先生から新しい URL を受け取ってください。</div>}
     <StudentView
       schoolName={schoolName}
       classes={classes}
@@ -4803,9 +5056,10 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       publishedAt={publishedAt}
       onExit={null}
     />
-  );
+  </>);
 
-  if((modeParam==="teacher"||!isAdmin)&&dbLoaded) return(
+  if((modeParam==="teacher"||!isAdmin)&&dbLoaded) return(<>
+    {nameLock&&<div style={{position:"fixed",bottom:8,left:"50%",transform:"translateX(-50%)",zIndex:600,background:"#FFFBEB",border:"1px solid #FCD34D",borderRadius:8,padding:"6px 12px",fontSize:12,color:"#92400E",boxShadow:"0 2px 8px rgba(0,0,0,0.15)"}}>先生の名前を表示するには、先生から新しい URL を受け取ってください。</div>}
     <TeacherView
       schoolName={schoolName}
       classes={classes}
@@ -4816,7 +5070,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       onExit={null}
       onLogout={onLogout}
     />
-  );
+  </>);
 
   if(!dbLoaded) return(
     <div style={{minHeight:"100vh",background:"#F0F4F8",display:"flex",alignItems:"center",justifyContent:"center",fontFamily:"'Noto Sans JP',sans-serif"}}>
@@ -4854,11 +5108,61 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
 
   return(
     <div style={{minHeight:"100vh",background:"#F0F4F8",fontFamily:"'Noto Sans JP','Hiragino Sans',sans-serif",zoom:zoom,
+      paddingBottom:44/zoom, /* 【v8_7_53】下の帯（40px）に隠れないよう、いちばん下を空ける */
       marginRight:((conflictResolveModal&&!panelMinimized)||chainModal||destPanel)?408:0, /* 【v8_7_40】3コマ回転パネルも右に出すので同じ幅を空ける */transition:"margin-right 0.3s cubic-bezier(0.4,0,0.2,1)"}}>
 
 
-      {/* ズームコントロール */}
-      <div style={{position:"fixed",bottom:16,right:16,zIndex:9999,zoom:`${1/zoom}`,display:"flex",alignItems:"center",gap:6,background:"rgba(255,255,255,0.95)",border:"1.5px solid #CBD5E1",borderRadius:10,padding:"6px 12px",boxShadow:"0 4px 16px rgba(0,0,0,0.12)"}}>
+      {/* 【v8_7_53】下の帯：連動の通知・色の凡例（ドラッグ中だけ）・表示倍率を、画面のいちばん下の1本にまとめる。
+          以前はそれぞれが画面に浮いていて、表（6限の行）や互いに重なっていた。右のパネルが開いているときは、その幅だけ短くする */}
+      <div style={{position:"fixed",left:0,bottom:0,right:((conflictResolveModal&&!panelMinimized)||chainModal||destPanel)?408*zoom:0,height:40,boxSizing:"border-box",zIndex:250,/* 【v8_7_62】小窓（300〜）より下。以前は 9999 で、小窓の下端に帯が重なった */zoom:`${1/zoom}`,
+        display:"flex",alignItems:"center",gap:14,padding:"0 12px",background:"rgba(255,255,255,0.97)",borderTop:"1.5px solid #CBD5E1",boxShadow:"0 -2px 8px rgba(0,0,0,0.06)",
+        transition:"right 0.3s cubic-bezier(0.4,0,0.2,1)"}}>
+        {/* 左：連動移動の通知（1行） */}
+        <div style={{flex:"0 1 auto",maxWidth:"62%",minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",fontSize:13,fontWeight:700,lineHeight:"38px", /* 【v8_7_76】つかんでいる駒・通知を優先して出す（以前は凡例に押されて「11…」のように切れた）。凡例のほうを2段にする */
+          color:linkNotice?.type==="warn"?"#92400E":"#065F46"}}>
+          {/* 【v8_7_57】つかんでいる駒を、共通の順（日時・教科・学級・先生）で1行に出す */}
+          {dragVisual&&!linkNotice&&(()=>{
+            const d=dragRef.current;const en=d?.entry;if(!en)return null;
+            const dc=d.dc||{};
+            const when=dc.isUnplaced?"未配置":dc.benchIdx!=null?"待機":dc.date?`${fmtMD(dc.date)}（${dowOf(dc.date)}）${dc.period}限`:dc.day?`${dc.day}${dc.period}限`:"";
+            const tchs=(en.teacherIds||[]).map(t=>tn(t)).filter(Boolean).join("・");
+            return(
+              <span style={{color:"#1E293B",fontWeight:600}}>
+                <span style={{color:"#64748B",fontWeight:700,marginRight:8}}>つかんでいる駒</span>
+                <span style={{background:gc(en.subject),border:"1px solid rgba(0,0,0,0.12)",borderRadius:6,padding:"3px 10px"}}>
+                  {when&&<span style={{color:"#475569",marginRight:10}}>{when}</span>}
+                  <b style={{marginRight:10}}>{en.subject}</b>
+                  <span style={{marginRight:10}}>{(en.classIds||[]).map(c=>cn(c)).join("・")}</span>
+                  <span>{tchs?tchs+"先生":(en._teacherName?en._teacherName+"先生":"")}</span>
+                </span>
+                {/* 【v8_7_77】いまの画面で置ける場所の数（緑・黄・紫・オレンジ）。少ないときは「行き先を探す」を案内する */}
+                {(()=>{
+                  const pre=view==="class"?"cv":view==="teacher"?"tv":"dv";
+                  let n=0;
+                  Object.entries(dragAnalysis||{}).forEach(([hk,d0])=>{if(!hk.startsWith(pre))return;const d1=withFix(d0,hk);if(d1&&["empty","swap","rotate","fixable","chain","linkswap"].includes(d1.type))n++;});
+                  return(
+                    <span style={{marginLeft:12,fontWeight:700,color:n<=2&&!fixScanBusy?"#B45309":"#475569"}}>
+                      置ける場所 {n}か所{fixScanBusy?"（調べ中…）":""}
+                      {!fixScanBusy&&n<=2&&<span style={{fontWeight:600}}>　少ないときは、マスを押して「🧭 行き先を探す」</span>}
+                    </span>
+                  );
+                })()}
+              </span>
+            );
+          })()}
+          {linkNotice&&<span style={{background:linkNotice.type==="warn"?"#FEF3C7":"#ECFDF5",border:`1.5px solid ${linkNotice.type==="warn"?"#FDE68A":"#A7F3D0"}`,borderRadius:6,padding:"4px 10px"}}>{linkNotice.text}</span>}
+        </div>
+        {/* 中央：ドラッグ中の色の凡例（変更コマ数の少ない順） */}
+        {dragVisual&&(
+          <div style={{flex:"1 1 0",minWidth:0,overflow:"hidden",maxHeight:38,fontSize:Math.min(12,Math.max(10,Math.round(12*zoom))),lineHeight:1.25,fontWeight:700,color:"#334155",display:"flex",flexWrap:"wrap",justifyContent:"flex-end",columnGap:12,rowGap:0,alignItems:"center",whiteSpace:"nowrap"}}> {/* 【v8_7_54】表示倍率に合わせて文字を縮め、入りきらないときは2段にする（以前は右端が切れた） */}
+            <span style={{color:"#64748B",fontWeight:600}}>変更の少ない順</span>
+            {[["#BBF7D0","#22C55E","空きへ移動（1コマ）"],["#FEF08A","#EAB308","1対1で入替（2コマ）"],["#DDD6FE","#7C3AED","3コマ回転（3コマ）"],["#FED7AA","#EA580C","どかして解消"],["#FEF2F2","#FCA5A5","重複（置けない）"]].map(([bg,bd,t])=>(
+              <span key={t}><span style={{display:"inline-block",width:10,height:10,background:bg,border:`2px solid ${bd}`,borderRadius:3,verticalAlign:"-2px",marginRight:5}}/>{t}</span>
+            ))}
+          </div>
+        )}
+        {/* 右：表示倍率 */}
+        <div style={{flexShrink:0,display:"flex",alignItems:"center",gap:6,marginLeft:"auto"}}>
         <button onClick={()=>setZoom(z=>Math.max(0.5,+(z-0.1).toFixed(1)))}
           style={{background:"none",border:"none",cursor:"pointer",fontSize:16,color:"#475569",lineHeight:1,padding:"0 2px"}}>－</button>
         <input type="range" min={50} max={150} step={5} value={Math.round(zoom*100)}
@@ -4880,11 +5184,37 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           style={{background:"none",border:"none",cursor:"pointer",fontSize:18,color:"#475569",lineHeight:1,padding:"0 2px"}}>
           {isFullscreen?"⊠":"⛶"}
         </button>
+        </div>
       </div>
+
+      {/* 【v8_7_55】出張で動かす授業の一覧（表示倍率の外＝画面に直接描く）。行を押すと、その先生の授業者別ビューに切り替えて「行き先を探す」を開く */}
+      {tripListPos&&tripTodo.length>0&&createPortal(
+        <>
+          <div onClick={()=>setTripListPos(null)} style={{position:"fixed",inset:0,zIndex:9000}}/>
+          <div style={{position:"fixed",left:Math.max(8,Math.min(tripListPos.left,window.innerWidth-468)),top:tripListPos.top,width:460,maxWidth:"calc(100vw - 16px)",maxHeight:"70vh",overflowY:"auto",zIndex:9001,
+            background:"white",border:"1.5px solid #FDBA74",borderRadius:10,boxShadow:"0 8px 28px rgba(0,0,0,0.2)",padding:"10px 12px",boxSizing:"border-box",
+            fontFamily:"'Noto Sans JP','Hiragino Sans',sans-serif",color:"#1E293B"}}>
+            <div style={{fontSize:14,fontWeight:800,color:"#9A3412",marginBottom:2}}>🚙 出張で動かす授業　{tripTodo.length}件</div>
+            <div style={{fontSize:12,color:"#64748B",marginBottom:8,lineHeight:1.5}}>出張の時間に、まだ残っている授業です（この週）。押すと、その先生の表に切り替えて、行き先の案を出します。</div>
+            {tripTodo.map(it=>(
+              <button key={it.key} onClick={()=>{setTripListPos(null);setView("teacher");setSelTch(it.tid);openDestFinder({entry:it.marker,day:dowOf(it.date),period:it.period,teacherId:it.tid,date:it.date});}}
+                style={{display:"grid",gridTemplateColumns:"132px 1fr auto",alignItems:"center",columnGap:8,width:"100%",textAlign:"left",padding:"7px 8px",marginBottom:4,
+                  border:"1px solid #E2E8F0",borderRadius:6,background:gc(it.lesson.subject),cursor:"pointer",fontFamily:"inherit",color:"#1E293B"}}>
+                <span style={{fontSize:13}}>{fmtMD(it.date)}（{dowOf(it.date)}）{it.period}限</span>
+                <span style={{fontSize:13,minWidth:0}}>
+                  <b>{it.lesson.subject}</b>　{(it.lesson.classIds||[]).map(c=>cn(c)).join("・")}　{tn(it.tid)}先生
+                </span>
+                <span style={{fontSize:12,fontWeight:700,color:"#0E7490",whiteSpace:"nowrap"}}>🧭 行き先を探す</span>
+              </button>
+            ))}
+          </div>
+        </>,
+        document.body
+      )}
 
       {/* ゴースト */}
       {dragVisual&&(
-        <div style={{position:"fixed",left:dragVisual.x+14,top:dragVisual.y-18,
+        <div style={{position:"fixed",left:dragVisual.x/zoom+14,top:dragVisual.y/zoom-18, /* 【v8_7_54】表示倍率（zoom）の内側なので、マウスの位置を倍率で割る。以前は 70% などに縮めると、札がマウスから離れた */
           background:"white",border:"2px solid #3B82F6",borderRadius:8,
           padding:"5px 12px",fontSize:12,fontWeight:700,color:"#1E293B",
           pointerEvents:"none",zIndex:9999,boxShadow:"0 6px 24px rgba(0,0,0,0.22)",
@@ -4893,32 +5223,20 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         </div>
       )}
 
-      {/* 【v8_7_36】ドラッグ中の色の凡例（変更コマ数の少ない順） */}
-      {dragVisual&&(
-        <div style={{position:"fixed",left:"50%",bottom:12,transform:"translateX(-50%)",
-          background:"rgba(255,255,255,0.96)",border:"1.5px solid #CBD5E1",borderRadius:10,
-          padding:"6px 14px",fontSize:11,fontWeight:700,color:"#334155",
-          pointerEvents:"none",zIndex:9998,boxShadow:"0 4px 16px rgba(0,0,0,0.18)",
-          display:"flex",gap:14,alignItems:"center",whiteSpace:"nowrap"}}>
-          <span style={{color:"#64748B",fontWeight:600}}>変更の少ない順</span>
-          {[["#DCFCE7","#22C55E","空きへ移動（1コマ）"],["#FEF9C3","#EAB308","1対1で入替（2コマ）"],["#DDD6FE","#7C3AED","3コマ回転（3コマ）"],["#FFEDD5","#EA580C","どかして解消（赤で止めると調べる）"],["#FEE2E2","#EF4444","重複"]].map(([bg,bd,t])=>(
-            <span key={t}><span style={{display:"inline-block",width:12,height:12,background:bg,border:`2px solid ${bd}`,borderRadius:3,verticalAlign:"-2px",marginRight:5}}/>{t}</span>
-          ))}
-        </div>
-      )}
-
-      {/* 🔗 連動移動の通知トースト */}
-      {linkNotice&&(
-        <div style={{position:"fixed",bottom:80,left:"50%",transform:"translateX(-50%)",
-          background:linkNotice.type==="warn"?"#FEF3C7":"#ECFDF5",
-          border:`1.5px solid ${linkNotice.type==="warn"?"#FDE68A":"#A7F3D0"}`,
-          borderRadius:8,padding:"10px 20px",fontSize:13,fontWeight:700,
-          color:linkNotice.type==="warn"?"#92400E":"#065F46",
-          boxShadow:"0 4px 16px rgba(0,0,0,0.15)",zIndex:9998,
-          whiteSpace:"nowrap",pointerEvents:"none"}}>
-          {linkNotice.text}
-        </div>
-      )}
+      {/* 【v8_7_53】ドラッグ中の説明：乗せているマスのすぐ下に出す。以前はマスの中（上側）に描いていて、表の枠で切れたり、つかんでいる駒の札に隠れたりした */}
+      {(()=>{
+        const da=(dragVisual&&hoverHk&&hoverHk!==dragVisual.srcHk)?withFix(dragAnalysis?.[hoverHk],hoverHk):null;
+        if(!da)return null;
+        return(
+          <DragTip hk={hoverHk} zoom={zoom} bg={da.type==="conflict"?"#7F1D1D":da.type==="linkwarn"?"#92400E":da.type==="linkswap"?"#0E7490":da.type==="empty"?"#14532D":da.type==="rotate"?"#5B21B6":da.type==="fixable"?"#9A3412":"#1E3A5F"}>
+            {da.type==="empty"&&"✓ ここへ移動（空きコマ）"}
+            {da.type==="swap"&&`⇄ ${da.swapSubject}（${(da.swapClasses||[]).map(c=>cn(c)).join("・")}）と入れ替え（2コマ変更）`}{da.type==="rotate"&&(da.rotateVia?`🔄 ${da.rotateSubject}と重なります → ${da.rotateSubject}を別の枠へどかす3コマ回転で解決できます（${da.rotateCount}案・3コマ変更）`:`🔄 ${da.rotateSubject}と1対1で入れ替えると重複します → 3コマ回転なら解決できます（${da.rotateCount}案・3コマ変更）`)}{da.type==="chain"&&`🔄 ${da.chainSubject} と3コマ回転候補`}{da.type==="fixable"&&`🧩 ${da.fixNames}と重なります → ${da.fixNames}を別の時間へどかせば解消できます（落とすと重複解消パネル・${da.fixCost}コマ変更）`}
+            {da.type==="conflict"&&((da.linkTids||[]).length>0&&[...(da.meetingTids||[]),...(da.unavailTids||[])].every(t=>da.linkTids.includes(t))?`🔗 連動の相手の${da.linkTids.map(tid=>tn(tid)).join("・")}先生は、この時限に${(da.meetingTids||[]).length?"会議があります":"不在です"}（いっしょに動くので置けません）`:da.meetingTids?.length>0?`📋 ${da.meetingTids.map(tid=>tn(tid)).join("・")}先生はこの時限に会議があります`:da.unavailTids?.length>0?`🚫 ${da.unavailTids.map(tid=>tn(tid)).join("・")}先生はこの時限に不在です`:da.conflictClasses?.length>0?`⚠ ${da.conflictClasses.map(c=>cn(c)).join("・")}が重複します`:"⚠ 先生が重複します")}{fixTarget(da)&&(da.fixNone?"（すぐ使えるどかし先は見つかりません。落とすとパネルで探せます）":"（止めると解消できるか調べます）")}
+            {da.type==="blocked"&&(da.same?"🚫 同じ授業（教科・学級・先生が同じ）なので、入れ替えても時間割は変わりません":da.blockNote?`🚫 ${da.blockNote}の時間には移動できません`:"🚫 空きコマには移動できません")}
+            {da.type==="linkwarn"&&(da.why?`🔗⚠ ${da.why} → 落とすとリンクが外れます`:`🔗⚠ 連動中の「${da.linkNames}」の移動先も塞がっています → ドロップするとリンクが外れます`)}{da.type==="linkswap"&&`🔗↩ ${da.blockerNames}を${da.srcDay}曜${da.srcPeriod}限に退かして連動移動できます`}
+          </DragTip>
+        );
+      })()}
 
       {/* ── 移動サマリー通知（複数コマの移動内容）── */}
       {moveNotice&&(
@@ -4986,8 +5304,9 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           ?<button onClick={jumpToNextConflict} title="クリックするたびに、次の重複箇所へ移動して点滅表示します" style={{background:"#EF4444",border:"1px solid #FCA5A5",color:"white",borderRadius:4,padding:"2px 8px",fontSize:11,fontWeight:700,flexShrink:0,cursor:"pointer",whiteSpace:"nowrap"}}>⚠ 重複 {conflictSlots.length||nConfl}件 ▸</button>
           :<span style={{background:"rgba(34,197,94,0.25)",borderRadius:4,padding:"2px 8px",fontSize:11,flexShrink:0}}>✓ 重複なし</span>
         }
+        {/* 【v8_7_67】「空き」→「授業の無い時間」。「空き」は、わざと授業をしない設定（欠課・出張など）や、置ける場所の意味でも使っているため */}
         {emptySlots.length>0&&
-          <button onClick={jumpToNextEmpty} title="クリックするたびに、次の空き（基本時間割にあるのに今週空のコマ）へ移動して点滅表示します。通級など基本コマが少ない学級は対象外。" style={{background:"#F59E0B",border:"1px solid #FCD34D",color:"white",borderRadius:4,padding:"2px 8px",fontSize:11,fontWeight:700,flexShrink:0,cursor:"pointer",whiteSpace:"nowrap"}}>◻ 空き {emptySlots.length}件 ▸</button>
+          <button onClick={jumpToNextEmpty} title="学級に授業の無い時間があります（基本時間割にあるのに、いまは空のコマ）。クリックするたびに、次の場所へ移動して点滅表示します。通級など基本コマが少ない学級は対象外。" style={{background:"#F59E0B",border:"1px solid #FCD34D",color:"white",borderRadius:4,padding:"2px 8px",fontSize:11,fontWeight:700,flexShrink:0,cursor:"pointer",whiteSpace:"nowrap"}}>◻ 授業の無い時間 {emptySlots.length}件 ▸</button>
         }
         <div style={{width:1,height:18,background:"rgba(255,255,255,0.25)",flexShrink:0,margin:"0 2px"}}/>
 
@@ -5024,7 +5343,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       </div>
 
       {/* ── タブ＋モード＋週ナビ（2行目）── */}
-      <div style={{background:"white",borderBottom:"2px solid #E2E8F0",padding:"0 12px",display:"flex",alignItems:"center",height:38,gap:4,overflowX:"auto",scrollbarWidth:"none"}}>
+      {/* 【v8_7_56】いま編集しているものを、帯の色と言葉で示す。基本時間割＝青（以後毎週に効く）／週間日課変更＝黄（その週だけ） */}
+      <div style={{background:dateMode?"#FFFBEB":"#EFF6FF",borderBottom:`2px solid ${dateMode?"#F59E0B":"#60A5FA"}`,padding:"0 12px",display:"flex",alignItems:"center",minHeight:38,gap:4,flexWrap:"wrap"}}> {/* 入りきらないときは2段にする（以前は右端の切り替えが画面の外に出て、見えない横スクロールになった） */}
         {[{k:"class",l:"🏫 学級別"},{k:"teacher",l:"👤 授業者別"},{k:"day",l:"📋 授業者一覧"}].map(t=>(
           <button key={t.k} onClick={()=>setView(t.k)} data-tab-type="view" data-tab-val={t.k}
             style={{padding:"0 14px",height:38,border:"none",cursor:"pointer",
@@ -5032,12 +5352,25 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
               background:"none",fontSize:12,fontWeight:view===t.k?700:400,
               color:view===t.k?"#1E3A5F":"#64748B",whiteSpace:"nowrap",flexShrink:0}}>{t.l}</button>
         ))}
+        {/* 【v8_7_59】モード切替。以前は右端にあり、入りきらないと2段目に落ちた。ビューのタブのすぐ右（必ず1段目）に置く */}
+        <div style={{display:"flex",borderRadius:5,overflow:"hidden",border:"1px solid #94A3B8",flexShrink:0,marginLeft:6}}>
+          {[{v:false,l:"📋 基本時間割"},{v:true,l:"📅 日課変更"}].map(({v,l})=>( /* 【v8_7_80】「週間日課変更」→「日課変更」（2行目を1行に収めるため。坪本さんの指示） */
+            <button key={String(v)} onClick={()=>setDateMode(v)} data-tab-type="mode" data-tab-val={String(v)} title={v?"週間日課変更（日付ごとの変更。その週だけに効きます）":"基本時間割（毎週の土台。以後のすべての週に効きます）"}
+              style={{padding:"4px 12px",border:"none",cursor:"pointer",fontSize:11,
+                background:dateMode===v?"#1E3A5F":"#F8FAFC",
+                color:dateMode===v?"white":"#64748B",
+                fontWeight:dateMode===v?700:400,whiteSpace:"nowrap"}}>{l}</button>
+          ))}
+        </div>
+        {!dateMode&&(
+          <span title="基本時間割での変更は、以後のすべての週に効きます" style={{marginLeft:6,background:"#DBEAFE",color:"#1E3A8A",border:"1px solid #93C5FD",borderRadius:4,padding:"2px 10px",fontSize:12,fontWeight:700,whiteSpace:"nowrap",flexShrink:0}}>基本時間割を編集中・毎週に効きます</span>
+        )}
         {/* 週ナビ（週間モード時のみ） */}
         {dateMode&&(
           <>
             <div style={{width:1,height:18,background:"#E2E8F0",flexShrink:0,margin:"0 4px"}}/>
             <button onClick={()=>setWkStart(addD(wkStart,-7))} style={{padding:"3px 10px",border:"1px solid #E2E8F0",borderRadius:4,cursor:"pointer",background:"#F8FAFC",fontSize:13,color:"#334155",flexShrink:0}}>◀</button>
-            <span style={{fontSize:12,fontWeight:700,color:"#1E3A5F",whiteSpace:"nowrap",flexShrink:0,minWidth:200,textAlign:"center"}}>{fmtWeek(wkStart,showWeekend)}</span>
+            <span title={fmtWeek(wkStart,showWeekend)} style={{fontSize:12,fontWeight:700,color:"#1E3A5F",whiteSpace:"nowrap",flexShrink:0,minWidth:118,textAlign:"center"}}>{fmtWeek(wkStart,showWeekend).split("〜")[0]}〜</span> {/* 【v8_7_59】週は始まりの日だけ出す（2行目を1行に収めるため。乗せると終わりの日も出る） */}
             {(()=>{const ab=getABWeek(wkStart,abWeekBase);return ab?(
               <span style={{background:ab==="A"?"#EFF6FF":"#FEF3C7",color:ab==="A"?"#2563EB":"#D97706",
                 border:`1.5px solid ${ab==="A"?"#BFDBFE":"#FCD34D"}`,borderRadius:5,
@@ -5047,7 +5380,16 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
             ):null;})()}
             <button onClick={()=>setWkStart(addD(wkStart,7))} style={{padding:"3px 10px",border:"1px solid #E2E8F0",borderRadius:4,cursor:"pointer",background:"#F8FAFC",fontSize:13,color:"#334155",flexShrink:0}}>▶</button>
             <button onClick={()=>setWkStart(getMon(todayStr()))} style={{padding:"3px 9px",border:"1px solid #E2E8F0",borderRadius:4,cursor:"pointer",background:"white",fontSize:11,color:"#64748B",flexShrink:0}}>今週</button>
+            {/* 【v8_7_61】「この週だけ」の札は外した（帯の黄色と、切り替えの表示で分かる。1行に収めるため） */}
             {wkChg>0&&<span style={{background:"#FEF3C7",color:"#92400E",fontSize:11,padding:"2px 8px",borderRadius:4,border:"1px solid #FDE68A",fontWeight:600,flexShrink:0}}>変更 {wkChg}件</span>}
+            {/* 【v8_7_55】出張で動かす授業：出張にしたのに、まだその時間に残っている授業の数。押すと一覧 */}
+            {tripTodo.length>0&&(
+              <button onClick={e=>{const r=e.currentTarget.getBoundingClientRect();setTripListPos(p=>p?null:{left:r.left,top:r.bottom+4});}}
+                title="出張の時間に、まだ残っている授業です。押すと一覧が出ます"
+                style={{padding:"3px 10px",border:"1px solid #FDBA74",borderRadius:4,cursor:"pointer",background:"#FFF7ED",fontSize:12,color:"#9A3412",fontWeight:700,whiteSpace:"nowrap",flexShrink:0}}>
+                🚙 出張で動かす {tripTodo.length}件
+              </button>
+            )}
             {/* ② 一括休日・欠課設定ボタン */}
             <button onClick={()=>setBatchModal(true)}
               style={{padding:"3px 10px",border:"1px solid #FCA5A5",borderRadius:4,cursor:"pointer",background:"#FFF1F2",fontSize:11,color:"#DC2626",fontWeight:700,whiteSpace:"nowrap",flexShrink:0}}>
@@ -5086,16 +5428,6 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
             {showWeekend?"🗓 土日あり":"🗓 土日なし"}
           </button>
         )}
-        {/* モード切替（右端） */}
-        <div style={{display:"flex",borderRadius:5,overflow:"hidden",border:"1px solid #E2E8F0",flexShrink:0}}>
-          {[{v:false,l:"📋 基本時間割"},{v:true,l:"📅 週間日課変更"}].map(({v,l})=>(
-            <button key={String(v)} onClick={()=>setDateMode(v)} data-tab-type="mode" data-tab-val={String(v)}
-              style={{padding:"4px 12px",border:"none",cursor:"pointer",fontSize:11,
-                background:dateMode===v?"#1E3A5F":"#F8FAFC",
-                color:dateMode===v?"white":"#64748B",
-                fontWeight:dateMode===v?700:400,whiteSpace:"nowrap"}}>{l}</button>
-          ))}
-        </div>
       </div>
 
       {/* メインレイアウト */}
@@ -5130,15 +5462,14 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
               return(
                 <div key={idx} data-hk={hk}
                   onPointerDown={e=>{if(e.button!==0||!entry)return;e.preventDefault();dragRef.current={entry,dc,onClick:()=>{},srcHk:hk,startX:e.clientX,startY:e.clientY,moved:false};}}
-                  style={{width:'100%',height:54,borderRadius:6,border:isDragHov?'2px solid #22C55E':'2px dashed #CBD5E1',background:isDragHov?'#DCFCE7':isDragSrc?'#BFDBFE':entry?gc(entry.subject):'#F8FAFC',display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',cursor:entry?'grab':'default',userSelect:'none',position:'relative',opacity:isDragSrc?0.4:1,transition:'all 0.1s',flexShrink:0}}>
+                  style={{width:'100%',height:66,boxSizing:'border-box',padding:'0 4px',borderRadius:6,border:isDragHov?'2px solid #22C55E':'2px dashed #CBD5E1',background:isDragHov?'#DCFCE7':isDragSrc?'#BFDBFE':entry?gc(entry.subject):'#F8FAFC',display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',cursor:entry?'grab':'default',userSelect:'none',position:'relative',opacity:isDragSrc?0.4:1,transition:'all 0.1s',flexShrink:0}}>
                   {entry?(
                     <>
-                      <div style={{fontSize:10,fontWeight:700,color:'#1E293B'}}>{entry.subject}</div>
-                      <div style={{fontSize:9,color:'#64748B'}}>{(entry.classIds||[]).map(c=>cn(c)).join('・')}</div>
-                      <div style={{fontSize:9,color:'#64748B'}}>{(entry.teacherIds||[]).map(t=>tn(t)).join('・')}先生</div>
-                      {entry._benchDay&&<div style={{fontSize:8,color:'#94A3B8'}}>{entry._benchDay}{entry._benchPeriod}限</div>}
+                      {/* 【v8_7_57】共通の駒カード（日時＝待機に置く前の時間） */}
+                      <KomaLines when={entry._benchDate?`元：${fmtMD(entry._benchDate)}（${dowOf(entry._benchDate)}）${entry._benchPeriod}限`:entry._benchDay?`元：${entry._benchDay}${entry._benchPeriod}限`:"待機"}
+                        subject={entry.subject} cls={(entry.classIds||[]).map(c=>cn(c)).join('・')} tch={(entry.teacherIds||[]).map(t=>tn(t)).join('・')+"先生"}/>
                       <button onClick={e=>{e.stopPropagation();setBench(p=>{const n=[...p];n[idx]=null;return n;})}}
-                        style={{position:'absolute',top:2,right:2,background:'rgba(0,0,0,0.1)',border:'none',borderRadius:3,cursor:'pointer',fontSize:9,color:'#6B7280',padding:'0 3px',lineHeight:'14px'}}>×</button>
+                        title="待機から消す" style={{position:'absolute',bottom:2,right:2,background:'rgba(0,0,0,0.1)',border:'none',borderRadius:3,cursor:'pointer',fontSize:9,color:'#6B7280',padding:'0 3px',lineHeight:'14px'}}>×</button>
                     </>
                   ):<div style={{fontSize:13,color:'#E2E8F0'}}>{idx+1}</div>}
                 </div>
@@ -5187,7 +5518,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                       // 複数isBlockedの場合はMultiCell、それ以外はCellTD
                       if(dateMode&&entries.filter(Boolean).length>1&&entries.every(x=>x?.isBlocked)){
                         return(
-                          <MultiCell key={i} entries={entries.filter(Boolean)} conflict={cellConflict} hk={hk} isConflictPulse={conflictPulseHks.has(hk)}
+                          <CellHost render={MultiCell} key={i} entries={entries.filter(Boolean)} conflict={cellConflict} hk={hk} isConflictPulse={conflictPulseHks.has(hk)}
                             dc={{day,period:p,date:c.date||null,matchCid:selCls,matchTid:null}}
                             periodPatternPicker={periodPatternPicker} setPeriodPatternPicker={setPeriodPatternPicker}
                             dayPatterns={dayPatterns} setPeriodPat={setPeriodPat} clearPeriodPat={clearPeriodPat}
@@ -5223,7 +5554,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                         );
                       }
                       return(
-                      <CellTD key={i} entry={e} conflict={cellConflict} hk={hk} baseEntry={be}
+                      <CellHost render={CellTD} key={i} entry={e} conflict={cellConflict} hk={hk} baseEntry={be}
                         dc={{day,period:p,date:c.date||null,matchCid:selCls,matchTid:null}}
                         periodPatternPicker={periodPatternPicker} setPeriodPatternPicker={setPeriodPatternPicker}
                         dayPatterns={dayPatterns} setPeriodPat={setPeriodPat} clearPeriodPat={clearPeriodPat}
@@ -5289,7 +5620,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                       const dayKey=dateMode?dowOf(c.date):activeDays[c.di];
                       const es=dateMode?gEs(c.date,p,selTch,true):gEs(dayKey,p,selTch);
                       const day=dateMode?dowOf(c.date):activeDays[c.di];return(
-                      <MultiCell key={i} entries={es} conflict={es.some(e=>conflicts.has(e.id))} hk={`tv${i}${p}`} isConflictPulse={conflictPulseHks.has(`tv${i}${p}`)}
+                      <CellHost render={MultiCell} key={i} entries={es} conflict={es.some(e=>conflicts.has(e.id))} hk={`tv${i}${p}`} isConflictPulse={conflictPulseHks.has(`tv${i}${p}`)}
                         dc={{day,period:p,date:c.date||null,matchCid:null,matchTid:selTch}}
                         periodPatternPicker={periodPatternPicker} setPeriodPatternPicker={setPeriodPatternPicker}
                         dayPatterns={dayPatterns} setPeriodPat={setPeriodPat} clearPeriodPat={clearPeriodPat}
@@ -5307,9 +5638,75 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           <div>
             <div style={{marginBottom:10,display:"flex",gap:5,flexWrap:"wrap",alignItems:"center"}}>
               <span style={{fontSize:12,color:"#64748B",fontWeight:700,marginRight:3}}>曜日：</span>
-              {cols.map((c,i)=><button key={i} onClick={()=>setSelDi(i)} onMouseEnter={e=>hoverSwitch(()=>setSelDi(i),e.currentTarget)} onMouseLeave={hoverSwitchCancel} data-tab="di" data-tab-type="di" data-tab-val={String(i)} style={chip(selDi===i)}>{c.label}</button>)}
+              {!dayWeek&&cols.map((c,i)=><button key={i} onClick={()=>setSelDi(i)} onMouseEnter={e=>hoverSwitch(()=>setSelDi(i),e.currentTarget)} onMouseLeave={hoverSwitchCancel} data-tab="di" data-tab-type="di" data-tab-val={String(i)} style={chip(selDi===i)}>{c.label}</button>)}
+              {dayWeek&&<span style={{fontSize:12,color:"#334155",fontWeight:700}}>1週間（先生が縦、曜日と時限が横）</span>}
+              {/* 【v8_7_73】1日ずつ／1週間 の切り替え */}
+              <div style={{display:"flex",borderRadius:5,overflow:"hidden",border:"1px solid #94A3B8",marginLeft:10}}>
+                {[{v:false,l:"1日ずつ"},{v:true,l:"1週間まとめて"}].map(({v,l})=>(
+                  <button key={String(v)} onClick={()=>setDayWeek(v)} data-tab-type="dayweek" data-tab-val={String(v)}
+                    style={{padding:"3px 12px",border:"none",cursor:"pointer",fontSize:12,background:dayWeek===v?"#1E3A5F":"#F8FAFC",color:dayWeek===v?"white":"#64748B",fontWeight:dayWeek===v?700:400,whiteSpace:"nowrap"}}>{l}</button>
+                ))}
+              </div>
             </div>
-            <div style={{overflowX:"auto",position:"relative"}}>
+            {/* 【v8_7_73】1週間まとめて：行＝先生、列＝曜日×時限。マスは1日ずつの表と同じ部品（MultiCell）で、同じようにつかんで動かせる。
+                全部の日が同時に出ているので、別の曜日へはそのまま運べる（タブへ寄せる必要がない）。矢印も日をまたいで描ける */}
+            {dayWeek&&(()=>{
+              const dayOf=c=>dateMode?dowOf(c.date):activeDays[c.di];
+              // 表示していない日の古い記録を消す（つかんでいる元のマスは残す）
+              const keepHk=dragRef.current?.srcHk,okPre=cols.map(c=>`dv${c.date||dayOf(c)}_`);
+              Object.keys(cellDataRef.current).forEach(k=>{if(k.startsWith("dv")&&k!==keepHk&&!okPre.some(pre=>k.startsWith(pre)))delete cellDataRef.current[k];});
+              const sep={width:5,minWidth:5,padding:0,background:"#1E3A5F"};
+              return(
+                <div style={{overflowX:"auto",position:"relative"}}>
+                  <table style={{borderCollapse:"collapse"}}>
+                    <thead>
+                      <tr>
+                        <th rowSpan={2} style={{...PTH,position:"sticky",left:0,zIndex:3,minWidth:76}}>授業者</th>
+                        {cols.map((c,ci)=>(
+                          <React.Fragment key={ci}>
+                            <th style={sep}/>
+                            <th colSpan={PERIODS.length} style={{...TH,padding:"3px 6px",whiteSpace:"nowrap",background:c.isWeekend?"#F5F3FF":"#F1F5F9",color:c.isWeekend?"#5B21B6":"#334155"}}>{String(c.label).replace("\n"," ")}</th>
+                          </React.Fragment>
+                        ))}
+                      </tr>
+                      <tr>
+                        {cols.map((c,ci)=>(
+                          <React.Fragment key={ci}>
+                            <th style={sep}/>
+                            {PERIODS.map(p=><th key={p} style={{...TH,padding:"1px 4px",fontSize:11,background:"#E2E8F0"}}>{p}</th>)}
+                          </React.Fragment>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>{teachers.map(teacher=>(
+                      <tr key={teacher.id}>
+                        <td style={{...PTH,fontSize:12,position:"sticky",left:0,zIndex:2,whiteSpace:"nowrap",textAlign:"left",padding:"4px 8px"}}>{teacher.name}先生</td>
+                        {cols.map((col,ci)=>{
+                          const day=dayOf(col);
+                          const dvDay=col.date||day;
+                          return(
+                            <React.Fragment key={ci}>
+                              <td style={sep}/>
+                              {PERIODS.map(p=>{
+                                const es=dateMode?gEs(col.date,p,teacher.id,true):gEs(day,p,teacher.id);
+                                const hk=`dv${dvDay}_${p}${teacher.id}`;
+                                return(
+                                  <CellHost render={MultiCell} key={p} compact entries={es} conflict={es.some(e=>conflicts.has(e.id))} hk={hk} isConflictPulse={conflictPulseHks.has(hk)}
+                                    dc={{day,period:p,date:col.date||null,matchCid:null,matchTid:teacher.id}}
+                                    meetingCellMap={meetingCellMap}
+                                    onClick={()=>{openModal(es[0]||null,{day,period:p,teacherId:teacher.id,date:col.date||null,hk});setLastEdited(hk);}}/>
+                                );
+                              })}
+                            </React.Fragment>
+                          );
+                        })}
+                      </tr>
+                    ))}</tbody>
+                  </table>
+                </div>
+              );
+            })()}
+            {!dayWeek&&<div style={{overflowX:"auto",position:"relative"}}>
               <table style={{borderCollapse:"collapse"}}>
                 <thead>
                   <tr>
@@ -5380,6 +5777,11 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                 <tbody>{PERIODS.map(p=>{
                   const col=cols[selDi];
                   const day=dateMode?dowOf(col.date):activeDays[selDi];
+                  // 【v8_7_70】授業者一覧のマスの識別子（hk）に、表示中の日を入れる。以前は「時限＋先生」だけで、日が違っても同じだったため、
+                  //   駒をつかんだまま別の曜日へ切り替えると、同じ時限のマスが「つかんだ元のマス」と見なされ、落としても何も起きなかった（既知の不具合）。
+                  //   表示していない日の古い記録は消しておく（つかんでいる元のマスだけは残す）。
+                  const dvDay=col.date||day;
+                  if(p===PERIODS[0]){const keep=dragRef.current?.srcHk;Object.keys(cellDataRef.current).forEach(k=>{if(k.startsWith("dv")&&k!==keep&&!k.startsWith(`dv${dvDay}_`))delete cellDataRef.current[k];});}
                   return(
                     <tr key={p}>
                       <td style={{...PTH,fontSize:11,position:"sticky",left:0,zIndex:2}}>{p}限</td>
@@ -5387,17 +5789,17 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                         const dayKey=dateMode?dowOf(col.date):activeDays[selDi];
                         const es=dateMode?gEs(col.date,p,teacher.id,true):gEs(dayKey,p,teacher.id);
                         return(
-                          <MultiCell key={teacher.id} entries={es} conflict={es.some(e=>conflicts.has(e.id))} hk={`dv${p}${teacher.id}`} isConflictPulse={conflictPulseHks.has(`dv${p}${teacher.id}`)}
+                          <CellHost render={MultiCell} key={teacher.id} entries={es} conflict={es.some(e=>conflicts.has(e.id))} hk={`dv${dvDay}_${p}${teacher.id}`} isConflictPulse={conflictPulseHks.has(`dv${dvDay}_${p}${teacher.id}`)}
                             dc={{day,period:p,date:col.date||null,matchCid:null,matchTid:teacher.id}}
                             meetingCellMap={meetingCellMap}
-                            onClick={()=>{const hk=`dv${p}${teacher.id}`;openModal(es[0]||null,{day,period:p,teacherId:teacher.id,date:col.date||null,hk});setLastEdited(hk);}}/>
+                            onClick={()=>{const hk=`dv${dvDay}_${p}${teacher.id}`;openModal(es[0]||null,{day,period:p,teacherId:teacher.id,date:col.date||null,hk});setLastEdited(hk);}}/>
                         );
                       })}
                     </tr>
                   );
                 })}</tbody>
               </table>
-            </div>
+            </div>}
           </div>
         )}
 
@@ -5455,15 +5857,14 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                   return(
                     <div key={entry.id} data-hk={hk}
                       onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();dragRef.current={entry,dc,onClick:()=>{},srcHk:hk,startX:e.clientX,startY:e.clientY,moved:false};}}
-                      style={{width:84,height:62,borderRadius:7,
+                      style={{width:96,height:70,boxSizing:"border-box",padding:"0 4px",borderRadius:7,
                         border:isDragHov?"2px solid #22C55E":"1.5px solid rgba(0,0,0,0.08)",
                         background:isDragHov?"#DCFCE7":isDragSrc?"rgba(191,219,254,0.5)":gc(entry.subject),
                         display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",
                         cursor:"grab",userSelect:"none",opacity:isDragSrc?0.35:1,
                         transition:"all 0.1s",flexShrink:0,position:"relative"}}>
-                      <div style={{fontSize:11,fontWeight:700,color:"#1E293B"}}>{entry.subject}</div>
-                      <div style={{fontSize:10,color:"#475569"}}>{cn(entry.classIds[0])}</div>
-                      <div style={{fontSize:10,color:"#64748B"}}>{entry._teacherName}先生</div>
+                      {/* 【v8_7_57】共通の駒カード */}
+                      <KomaLines when="未配置" whenColor="#B91C1C" subject={entry.subject} cls={cn(entry.classIds[0])} tch={entry._teacherName+"先生"}/>
                     </div>
                   );
                 })}
@@ -5517,13 +5918,43 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           onPointerDown={()=>setBlockPicker(null)}/>
       )}
 
+      {/* 【v8_7_88】氏名の鍵：鍵がない・ちがうときは、上に帯を出し、鍵を入れる画面を出す */}
+      {nameLock&&isAdmin&&!nameKeyOpen&&(
+        <div style={{position:"fixed",top:0,left:"50%",transform:"translateX(-50%)",zIndex:550,background:"#FEF3C7",border:"1.5px solid #F59E0B",borderTop:"none",borderRadius:"0 0 8px 8px",padding:"4px 12px",fontSize:12,fontWeight:700,color:"#92400E",display:"flex",gap:8,alignItems:"center"}}>
+          ⚠ 先生の氏名の鍵がないため、保存と公開を止めています
+          <button onClick={()=>setNameKeyOpen(true)} style={{padding:"2px 10px",background:"#4338CA",color:"white",border:"none",borderRadius:5,cursor:"pointer",fontSize:11,fontWeight:700}}>🔑 鍵を入れる</button>
+        </div>
+      )}
+      {nameLock&&isAdmin&&nameKeyOpen&&(
+        <NameKeyModal mode={nameLock}
+          onClose={()=>setNameKeyOpen(false)}
+          onSubmitKey={async(k)=>{
+            const{data:d,state}=await unsealData(nameRawRef.current||{},k);
+            if(state!=="ok")return false;
+            saveNameKey(k);NAME_VAULT.key=k;NAME_VAULT.locked=false;
+            const names=Object.fromEntries((d.teachers||[]).map(t=>[t.id,t.name]));
+            setTeachers(prev=>prev.map(t=>Object.prototype.hasOwnProperty.call(names,t.id)?{...t,name:names[t.id]}:t));
+            setAdminEmails(d.adminEmails||[]);
+            setNameLock(null);setNameKeyOpen(false);
+            return true;
+          }}
+          onRemake={()=>{
+            const k=newNameKey();saveNameKey(k);NAME_VAULT.key=k;NAME_VAULT.locked=false;
+            setNameLock(null);setNameKeyOpen(false);setNameKeyNew(true);
+          }}/>
+      )}
+      {nameKeyNew&&!nameLock&&isAdmin&&<NameKeyModal mode="new" onClose={()=>setNameKeyNew(false)}/>}
+
       {/* ── ④ BackupRestoreModal ── */}
       {backupModal&&(
         <BackupRestoreModal
           onRestore={async(id)=>{
             try{
-              const d=await sbRestoreBackup(id);
-              if(!d){alert('データが見つかりませんでした。');return;}
+              const rawB=await sbRestoreBackup(id);
+              if(!rawB){alert('データが見つかりませんでした。');return;}
+              // 【v8_7_88】鍵のかかったバックアップは、今の鍵で氏名にもどす。もどせないときは、先生の欄が ID になる
+              const{data:d,state:bState}=await unsealData(rawB,NAME_VAULT.key);
+              if((bState==='nokey'||bState==='badkey')&&!window.confirm('このバックアップの先生の氏名は、今の鍵では読めません（別の鍵で保存されたものです）。\n復元すると、先生の欄が「T01」などの ID になります。あとで先生の一覧で氏名を入れ直せます。\n復元しますか？'))return;
               if(d.base?.length)     setBase(d.base);
               if(d.changes?.length)  setChanges(d.changes);
               if(d.teachers?.length) setTeachers(d.teachers);
@@ -5763,6 +6194,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       {/* ── 【v8_7_46】🧭 行き先の提案パネル ── */}
       {destPanel&&(
         <DestPanel dest={destPanel} classes={classes} teachers={teachers} dateMode={dateMode} slotApi={slotApi} onSearchNext={searchDestNextWeek}
+          onFindSubst={destPanel?.srcModal?()=>{const m=destPanel.srcModal;setDestPanel(null);setCandidateTargetPulse(null);setModal({...m,openSubst:true});}:null}
           onExec={executeDest} onClose={()=>{setDestPanel(null);setCandidateTargetPulse(null);}}/>
       )}
       {/* ── 3コマ回転ダイアログ ── */}
@@ -6584,7 +7016,7 @@ function EditModal({modal,base,changes,teachers,classes,subjects,dateMode,substS
   const[tab,setTab]=useState(isChangeMode?"change":"base");
   const[isBlocked,setIsBlocked]=useState(openedFromBlocked?false:existChg?.isBlocked||false);
   const[blockReason,setBlockReason]=useState(existChg?.note||"欠課");
-  const[isSubst,setIsSubst]=useState(openedFromBlocked?true:existChg?.isSubst||false);
+  const[isSubst,setIsSubst]=useState((openedFromBlocked||modal?.openSubst)?true:existChg?.isSubst||false); // 【v8_7_62】openSubst：行き先の提案の「補欠の先生を探す」から開いたとき
   const[selSubj,setSelSubj]=useState(baseEntry?.subject||subjects?.[0]||"国語");
   const[selTids,setSelTids]=useState(openedFromBlocked?[]:(entry?.teacherIds||baseEntry?.teacherIds||[ctxTid||teachers[0]?.id].filter(Boolean)));
   const[selCids,setSelCids]=useState(entry?.classIds||baseEntry?.classIds||[initCid]);
@@ -6592,7 +7024,9 @@ function EditModal({modal,base,changes,teachers,classes,subjects,dateMode,substS
   const[altWeek,setAltWeek]=useState(baseEntry?.altWeek||""); // ""=毎週, "A"=A週のみ, "B"=B週のみ
   const[addingPair,setAddingPair]=React.useState(false); // B週ペア追加モード
   const[linkGroup,setLinkGroup]=useState(baseEntry?.linkGroup||null);
-  const[substOpen,setSubstOpen]=useState(false); // 【v8_7_45】「👤 補欠の先生を探す」の一覧を開いているか
+  const[substOpen,setSubstOpen]=useState(!!modal?.openSubst); // 【v8_7_45】「👤 補欠の先生を探す」の一覧を開いているか（【v8_7_62】行き先の提案から来たときは最初から開く）
+  const substRef=useRef(null);
+  useEffect(()=>{if(modal?.openSubst&&substRef.current){try{substRef.current.scrollIntoView({block:"center"});}catch(_){}}},[]); // 一覧が見える位置まで小窓の中を送る
 
   // 連動リンク：同じ linkGroup を持つ他エントリ（同じ day+period）
   const linkedEntries=linkGroup
@@ -6670,6 +7104,14 @@ function EditModal({modal,base,changes,teachers,classes,subjects,dateMode,substS
         <div style={{padding:"16px 20px 12px",borderBottom:"1px solid #F1F5F9",flexShrink:0}}>
           <div style={{fontSize:11,color:"#94A3B8"}}>{day}曜日 第{period}限{date?` ／ ${date.slice(5).replace("-","月")}日`:""}</div>
           <div style={{fontWeight:700,fontSize:16,color:"#1E3A5F",marginTop:2}}>授業の設定</div>
+          {/* 【v8_7_57】何を編集しているかを、共通の順（教科・学級・先生）で出す */}
+          {entry?.subject&&(
+            <div style={{marginTop:6,display:"inline-flex",flexWrap:"wrap",columnGap:10,alignItems:"baseline",background:gc(entry.subject),border:"1px solid rgba(0,0,0,0.12)",borderRadius:6,padding:"4px 10px",fontSize:13,color:"#1E293B"}}>
+              <b>{entry.subject}</b>
+              <span>{(entry.classIds||[]).map(c=>cn(c)).join("・")}</span>
+              <span>{(entry.teacherIds||[]).map(t=>tn(t)).filter(Boolean).join("・")}{(entry.teacherIds||[]).length>0?"先生":""}</span>
+            </div>
+          )}
         </div>
         {isChangeMode&&(
           <div style={{display:"flex",gap:4,padding:"10px 20px 0",flexShrink:0}}>
@@ -6703,8 +7145,8 @@ function EditModal({modal,base,changes,teachers,classes,subjects,dateMode,substS
                 <button onClick={e=>onOpenPeriodPattern(e)}
                   style={{width:"100%",marginBottom:14,padding:"10px 14px",textAlign:"left",
                     background:"#F5F3FF",border:"2px solid #C4B5FD",borderRadius:8,cursor:"pointer"}}>
-                  <div style={{fontWeight:700,fontSize:13,color:"#6D28D9"}}>⇄ この時限に別の曜日・時限の授業を入れる（学校全体）</div>
-                  <div style={{fontSize:11,color:"#94A3B8",marginTop:2}}>例：月曜6限に火曜3限の授業を全学級いっせいに実施。日課パターンとして保存され、移動候補にも反映されます。</div>
+                  <div style={{fontWeight:700,fontSize:13,color:"#6D28D9"}}>⇄ 時限パターン：この時限に別の曜日・時限の授業を入れる（学校全体）</div>
+                  <div style={{fontSize:11,color:"#94A3B8",marginTop:2}}>例：月曜6限に火曜3限の授業を全学級いっせいに実施。時限パターンとして保存され、移動候補にも反映されます。（「欠課・行事入力」の「時限パターン」と同じものです）</div>
                 </button>
               )}
               <div style={{marginBottom:14,borderRadius:8,border:`2px solid ${isBlocked?"#4B5563":"#E5E7EB"}`,overflow:"hidden"}}>
@@ -6767,7 +7209,7 @@ function EditModal({modal,base,changes,teachers,classes,subjects,dateMode,substS
                       const when=`${d.getMonth()+1}/${d.getDate()}（${"日月火水木金土"[d.getDay()]}）${period}限`;
                       const badge=(txt,bg,fg)=><span style={{fontSize:10,fontWeight:700,background:bg,color:fg,borderRadius:4,padding:"1px 6px",whiteSpace:"nowrap"}}>{txt}</span>;
                       return(
-                        <div style={{marginTop:6}}>
+                        <div ref={substRef} style={{marginTop:6}}>
                           <button onClick={()=>setSubstOpen(v=>!v)}
                             style={{padding:"6px 12px",borderRadius:6,border:"1.5px solid #DC2626",background:substOpen?"#DC2626":"white",color:substOpen?"white":"#DC2626",fontSize:12,fontWeight:700,cursor:"pointer"}}>
                             👤 補欠の先生を探す{substOpen?"（閉じる）":`（空いている先生 ${nFree}人）`}
@@ -6775,7 +7217,7 @@ function EditModal({modal,base,changes,teachers,classes,subjects,dateMode,substS
                           {substOpen&&(
                             <div style={{marginTop:6,border:"1.5px solid #FECACA",borderRadius:8,overflow:"hidden"}}>
                               <div style={{fontSize:11,color:"#7F1D1D",background:"#FEF2F2",padding:"6px 10px",fontWeight:600,lineHeight:1.5}}>
-                                {when}に入れる先生（空いている先生が上・この学級の担当→この教科の先生→その日の授業が少ない順）。クリックで選ぶ／もう一度で外す。
+                                {when}に入れる先生（空いている先生が上・この学級の担当→この教科の先生→その日の授業が少ない順）。下の小さな枠は、その日のその先生の時間割です（赤い枠が、いま入れる時限）。クリックで選ぶ／もう一度で外す。
                               </div>
                               <div style={{maxHeight:260,overflowY:"auto"}}>
                                 {rows.map(r=>{
@@ -6791,6 +7233,24 @@ function EditModal({modal,base,changes,teachers,classes,subjects,dateMode,substS
                                       {!clsT(r.t)&&subjT(r.t)&&badge(`${selSubj}の先生`,"#FEF9C3","#854D0E")}
                                       {r.free&&<span style={{fontSize:10,color:"#64748B"}}>その日 {r.dayCount}コマ</span>}
                                       {!r.free&&<span style={{fontSize:10,color:"#64748B"}}>{r.reasons.join("／")}</span>}
+                                      {/* 【v8_7_74】その日の、この先生の時間割（1〜6限）。太い枠が、いま補欠を入れる時限。乗せると学級も出る */}
+                                      {r.daySched&&(
+                                        <div style={{flexBasis:"100%",display:"flex",gap:3,marginLeft:20,marginTop:2}}>
+                                          {r.daySched.map(d=>{
+                                            const cur=d.pp===period;
+                                            const bg=d.kind==="lesson"?gc(d.subject):d.kind==="meeting"?"#E0E7FF":d.kind==="blocked"?"#E5E7EB":d.kind==="off"?"#F1F5F9":"white";
+                                            const tx=d.kind==="lesson"?d.subject:d.kind==="meeting"?"会議":d.kind==="blocked"?(d.label||"出張").slice(0,2):d.kind==="off"?"勤務外":"―";
+                                            return(
+                                              <div key={d.pp} title={`${d.pp}限：${d.label}`}
+                                                style={{flex:"1 1 0",minWidth:0,textAlign:"center",borderRadius:4,padding:"1px 0 2px",background:bg,
+                                                  border:cur?"2px solid #DC2626":"1px solid #CBD5E1",color:d.kind==="free"?"#94A3B8":"#1E293B",opacity:d.kind==="off"?0.6:1}}>
+                                                <div style={{fontSize:8,color:cur?"#DC2626":"#64748B",fontWeight:700,lineHeight:1.2}}>{d.pp}限</div>
+                                                <div style={{fontSize:10,fontWeight:d.kind==="lesson"?700:400,lineHeight:1.2,overflow:"hidden",whiteSpace:"nowrap"}}>{tx}</div>
+                                              </div>
+                                            );
+                                          })}
+                                        </div>
+                                      )}
                                     </div>
                                   );
                                 })}
@@ -6897,7 +7357,7 @@ function EditModal({modal,base,changes,teachers,classes,subjects,dateMode,substS
           <button onClick={save} disabled={!canSave} style={{flex:1,padding:"10px",background:!canSave?"#E2E8F0":tab==="change"?(isBlocked?"#374151":"#F59E0B"):"#1E3A5F",color:!canSave?"#94A3B8":"white",border:"none",borderRadius:6,cursor:canSave?"pointer":"not-allowed",fontSize:14,fontWeight:700}}>
             {tab==="change"?(isBlocked?"🚫 空きで保存":"💾 変更を保存"):"💾 基本を保存"}
           </button>
-          {existChg&&<button onClick={()=>onClearChange(existChg.id)} style={{padding:"10px 12px",background:"#FEE2E2",color:"#DC2626",border:"1px solid #FECACA",borderRadius:6,cursor:"pointer",fontSize:12,fontWeight:600}}>取消</button>}
+          {existChg&&<button onClick={()=>onClearChange(existChg.id)} style={{padding:"10px 12px",background:"#FEE2E2",color:"#DC2626",border:"1px solid #FECACA",borderRadius:6,cursor:"pointer",fontSize:12,fontWeight:600,whiteSpace:"nowrap"}} title="この日・この時限に入れた変更（授業の変更・補欠・出張など）を消して、基本時間割どおりに戻します">変更を消す</button>}{/* 【v8_7_67】「取消」→「変更を消す」。ヘッダーの「取消」（操作を1つ戻す）と区別する */}
           {tab==="base"&&baseEntry&&baseEntry.altWeek&&(
             <button onClick={()=>{
               // 反対週の空エントリを事前作成してからモーダルを閉じる
@@ -6925,7 +7385,21 @@ function EditModal({modal,base,changes,teachers,classes,subjects,dateMode,substS
 }
 
 // ── AssignGrid ────────────────────────────────────────────────────────────────
-function AssignGrid({teacher,classes,subjects,setTeachers}){
+function AssignGrid({teacher,classes,subjects,setTeachers,maxH}){
+  // 【v8_7_51】表の枠を、初期設定の画面の下端まで広げる（画面の大きさを変えたら合わせ直す）。横スクロールバーが画面の中に見えるように。
+  const boxRef=React.useRef(null);
+  const[fitH,setFitH]=React.useState(null);
+  React.useLayoutEffect(()=>{
+    const fit=()=>{
+      const el=boxRef.current;if(!el)return;
+      const body=el.closest('[data-setup-body]');if(!body)return;
+      const b=body.getBoundingClientRect(),r=el.getBoundingClientRect();
+      setFitH(Math.max(180,Math.floor(b.bottom-r.top-18)));
+    };
+    fit();
+    window.addEventListener('resize',fit);
+    return()=>window.removeEventListener('resize',fit);
+  },[maxH,teacher?.id]);
   const getN=(c,s)=>(teacher.asgn||[]).find(a=>a.c===c&&a.s===s)?.n||0;
   const setN=(c,s,v)=>{
     const n=Math.max(0,Math.min(10,Number(v)||0));
@@ -6948,7 +7422,9 @@ function AssignGrid({teacher,classes,subjects,setTeachers}){
           🔄 全てゼロにリセット
         </button>
       </div>
-      <div style={{overflowX:"auto",overflowY:"auto",maxHeight:"60vh",position:"relative"}}>
+      {/* 【v8_7_51】表の枠の高さを初期設定の画面に収まるようにする（以前は画面の60%で、横スクロールバーが画面の外に隠れていた） */}
+      <div style={{fontSize:10.5,color:"#94A3B8",marginBottom:4}}>学級が多いときは、表を横にスクロールして見ます（下のスクロールバー、または Shift＋マウスホイール）。</div>
+      <div ref={boxRef} style={{overflowX:"auto",overflowY:"auto",maxHeight:fitH||maxH||"60vh",position:"relative"}}>
         <table style={{borderCollapse:"collapse",fontSize:12}}>
           <thead>
             <tr>
@@ -7039,7 +7515,8 @@ function SetupModal({schoolName,setSchoolName,adminEmails,setAdminEmails,classes
   const addTch=()=>{if(!newTch.trim())return;const id="T"+(Date.now()%100000).toString().padStart(4,"0");setTeachers(p=>[...p,{id,name:newTch.trim(),asgn:[]}]);setNewTch("");};
   const delTch=id=>setTeachers(p=>p.filter(t=>t.id!==id));
   const TABS=[{k:"school",l:"🏫 学校情報"},{k:"class",l:"📋 学級設定"},{k:"subject",l:"📚 教科設定"},{k:"teacher",l:"➕ 教員追加/削除"},{k:"assign",l:"👤 担当・コマ数"},{k:"holiday",l:"🗓 祝日登録"}];
-  const[modalSize,setModalSize]=React.useState({w:660,h:Math.min(600,window.innerHeight*0.9)});
+  // 【v8_7_51】初めから大きめに開く（担当・コマ数の表が、学級が多くても見やすいように）
+  const[modalSize,setModalSize]=React.useState({w:Math.min(1360,window.innerWidth*0.94),h:Math.min(820,window.innerHeight*0.9)});
   const isResizingRef=React.useRef(false);
   const startResize=(e,dir)=>{
     e.preventDefault();
@@ -7095,7 +7572,7 @@ function SetupModal({schoolName,setSchoolName,adminEmails,setAdminEmails,classes
             ))}
           </div>
         </div>
-        <div style={{overflowY:"auto",flex:1,padding:"16px 20px"}}>
+        <div data-setup-body="1" style={{overflowY:"auto",flex:1,padding:"16px 20px"}}>
           {tab==="school"&&(
             <div>
               <div style={{fontSize:12,color:"#64748B",marginBottom:14}}>学校名を設定します。ヘッダーに表示されます。</div>
@@ -7186,7 +7663,7 @@ function SetupModal({schoolName,setSchoolName,adminEmails,setAdminEmails,classes
               <div style={{display:"flex",gap:6}}>
                 <input value={newEmail} onChange={e=>setNewEmail(e.target.value)}
                   onKeyDown={e=>{if(e.key==="Enter")handleAddAdmin();}}
-                  placeholder="例：teacher@tonami-city.ed.jp" style={{...INP,marginBottom:0}}/>
+                  placeholder={"例："+EMAIL_EXAMPLE} style={{...INP,marginBottom:0}}/>
                 <button onClick={handleAddAdmin} disabled={adminBusy}
                   style={BTN("#1E3A5F","white",{opacity:adminBusy?0.6:1})}>＋ 登録</button>
               </div>
@@ -7259,7 +7736,7 @@ function SetupModal({schoolName,setSchoolName,adminEmails,setAdminEmails,classes
                 ))}
               </div>
               {teachers.find(t=>t.id===selCls)&&
-                <AssignGrid teacher={teachers.find(t=>t.id===selCls)} classes={classes} subjects={subjects} setTeachers={setTeachers}/>
+                <AssignGrid teacher={teachers.find(t=>t.id===selCls)} classes={classes} subjects={subjects} setTeachers={setTeachers} maxH={Math.max(180,(modalSize?.h||600)-420)}/>
               }
             </div>
           )}
@@ -8597,6 +9074,88 @@ function PeriodPatternBatchTab({wkStart,onApplyPattern,onClose}){
   );
 }
 
+// 【v8_7_88】氏名の鍵を入れる画面（鍵のかかったデータなのに、このブラウザに鍵がない・ちがうとき）と、
+//   初めて鍵を作ったときのお知らせ。鍵を入れるまで保存は止めている
+function NameKeyModal({mode,onSubmitKey,onRemake,onClose}){
+  const[val,setVal]=React.useState("");
+  const[err,setErr]=React.useState("");
+  const[busy,setBusy]=React.useState(false);
+  const[copied,setCopied]=React.useState(false);
+  const OVL={position:"fixed",inset:0,background:"rgba(15,23,42,0.65)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:600};
+  const BOX={background:"white",borderRadius:12,width:520,maxWidth:"94vw",padding:"18px 20px",boxShadow:"0 20px 60px rgba(0,0,0,0.3)",fontSize:13,color:"#1E293B",lineHeight:1.7};
+  const BTN={padding:"7px 14px",border:"none",borderRadius:7,cursor:"pointer",fontSize:12,fontWeight:700};
+  if(mode==="new") return(
+    <div style={OVL}>
+      <div style={BOX}>
+        <div style={{fontWeight:700,fontSize:16,color:"#1E3A5F",marginBottom:8}}>🔑 先生の氏名に鍵をかけました</div>
+        <div>この版から、先生の氏名と管理者のメールアドレスは、<b>鍵をかけてから保存</b>します。学校の外のサービス（Supabase）には、氏名を置きません。</div>
+        <ul style={{margin:"8px 0",paddingLeft:20}}>
+          <li>鍵は、このブラウザに覚えました。<b>鍵を控えておいてください</b>（先生だけが見られる場所に。チャットやメールには貼らない）。</li>
+          <li>ほかの管理者や、別のパソコンで管理画面を開くときは、この鍵を入れます。</li>
+          <li>今までに配った閲覧 URL には鍵がないため、先生の欄が「T01」などになります。「🔗 URL管理」で<b>新しく発行して配り直してください</b>。</li>
+        </ul>
+        <div style={{display:"flex",gap:8,justifyContent:"flex-end",marginTop:10}}>
+          <button onClick={async()=>{await navigator.clipboard.writeText(NAME_VAULT.key||"");setCopied(true);}} style={{...BTN,background:copied?"#15803D":"#4338CA",color:"white"}}>{copied?"✓ 鍵をコピーしました":"📋 鍵をコピーする"}</button>
+          <button onClick={onClose} style={{...BTN,background:"#E2E8F0",color:"#1E293B"}}>閉じる</button>
+        </div>
+      </div>
+    </div>
+  );
+  return(
+    <div style={OVL}>
+      <div style={BOX}>
+        <div style={{fontWeight:700,fontSize:16,color:"#1E3A5F",marginBottom:8}}>🔑 先生の氏名の鍵を入れてください</div>
+        <div>{mode==="badkey"?"このブラウザに覚えている鍵では、先生の氏名を読めませんでした。":"このブラウザには、先生の氏名の鍵がありません（パソコンやブラウザを変えたときなど）。"}</div>
+        <div style={{marginTop:6}}>鍵を入れるまで、先生の欄は「T01」などになり、<b>保存と公開を止めています</b>。</div>
+        <div style={{marginTop:6,fontSize:12,color:"#475569"}}>鍵は、控えておいた鍵か、教員用の閲覧 URL の <b>#k=</b> のうしろの文字です。教員用の閲覧 URL をそのまま貼ってもかまいません。</div>
+        <input value={val} onChange={e=>{setVal(e.target.value);setErr("");}} placeholder="鍵（43文字）、または教員用の閲覧 URL"
+          style={{width:"100%",boxSizing:"border-box",marginTop:10,padding:"8px 10px",border:"1px solid #CBD5E1",borderRadius:6,fontSize:13,fontFamily:"monospace"}}/>
+        {err&&<div style={{color:"#B91C1C",fontSize:12,marginTop:4}}>{err}</div>}
+        <div style={{display:"flex",gap:8,justifyContent:"flex-end",marginTop:12,flexWrap:"wrap"}}>
+          <button disabled={busy} onClick={()=>{
+            if(!window.confirm("鍵を作り直しますか？\n先生の欄は「T01」などのままになり、先生の一覧で氏名を入れ直す必要があります。\n配った閲覧 URL も、新しく発行して配り直す必要があります。"))return;
+            onRemake();
+          }} style={{...BTN,background:"#FEE2E2",color:"#B91C1C"}}>鍵をなくした（作り直す）</button>
+          <button onClick={onClose} style={{...BTN,background:"#E2E8F0",color:"#1E293B"}}>あとで</button>
+          <button disabled={busy||!val.trim()} onClick={async()=>{
+            const t=val.trim();
+            const k=isNameKey(t)?t:nameKeyFromHash(t.includes("#")?t.slice(t.indexOf("#")):"");
+            if(!k){setErr("鍵の形がちがいます（43文字の英数字、または #k= のついた URL）");return;}
+            setBusy(true);
+            const ok=await onSubmitKey(k);
+            setBusy(false);
+            if(!ok)setErr("この鍵では、先生の氏名を読めませんでした。");
+          }} style={{...BTN,background:"#4338CA",color:"white"}}>{busy?"確かめています…":"鍵を入れる"}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// 【v8_7_88】QR コードを、このブラウザの中で作る（以前は外のサービス api.qrserver.com に URL を送っていた）
+function QrBox({url,color}){
+  const[src,setSrc]=React.useState(null);
+  const[err,setErr]=React.useState(false);
+  React.useEffect(()=>{
+    let alive=true;
+    QRCode.toDataURL(url,{width:320,margin:2,errorCorrectionLevel:"M"})
+      .then(d=>{if(alive)setSrc(d);})
+      .catch(()=>{if(alive)setErr(true);});
+    return()=>{alive=false;};
+  },[url]);
+  if(err)return <div style={{padding:"8px 0",fontSize:11,color:"#B91C1C",textAlign:"center"}}>QR コードを作れませんでした。URL をコピーして配ってください。</div>;
+  return(
+    <div style={{textAlign:"center",padding:"8px 0"}}>
+      {src?<img src={src} alt="QRコード" style={{width:160,height:160,border:"1px solid #E2E8F0",borderRadius:6}}/>:<div style={{fontSize:11,color:"#94A3B8"}}>QR コードを作っています…</div>}
+      <div style={{fontSize:10,color:"#94A3B8",marginTop:4}}>スマートフォンでスキャンしてください</div>
+      {src&&<a href={src} download="qrcode.png"
+        style={{display:"inline-block",marginTop:4,fontSize:11,color:color,textDecoration:"underline",cursor:"pointer"}}>
+        📥 QR画像をダウンロード
+      </a>}
+    </div>
+  );
+}
+
 function UrlManageModal({classes,onClose}){
   const BASE_URL=window.location.origin+window.location.pathname;
   const[tokens,setTokens]=React.useState([]);
@@ -8632,8 +9191,6 @@ function UrlManageModal({classes,onClose}){
     setTimeout(()=>setCopied(null),2000);
   };
 
-  // QRコードをGoogle Charts APIで生成
-  const qrSrc=url=>`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(url)}`;
 
   const OVL={position:"fixed",inset:0,background:"rgba(15,23,42,0.65)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:500};
   const BOX={background:"white",borderRadius:12,width:600,maxWidth:"97vw",maxHeight:"92vh",display:"flex",flexDirection:"column",boxShadow:"0 20px 60px rgba(0,0,0,0.3)"};
@@ -8641,8 +9198,11 @@ function UrlManageModal({classes,onClose}){
   const studentTokens=tokens.filter(t=>t.type==="student");
   const teacherTokens=tokens.filter(t=>t.type==="teacher");
 
+  // 【v8_7_88】閲覧 URL には、# のうしろに氏名の鍵をつける（# のうしろはサーバーに送られない）。鍵はデータベースには保存しない
+  const nameKey=NAME_VAULT.key;
+  const[keyCopied,setKeyCopied]=React.useState(false);
   const UrlRow=({r,color="#1D4ED8",bg="#F0F9FF",border="#BAE6FD"})=>{
-    const url=r.short_url||`${BASE_URL}?t=${r.token}`;
+    const url=withNameKey(`${BASE_URL}?t=${r.token}`,nameKey);
     return(
       <div style={{padding:"10px 12px",background:bg,borderRadius:7,border:`1px solid ${border}`,marginBottom:6}}>
         <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:6}}>
@@ -8660,16 +9220,7 @@ function UrlManageModal({classes,onClose}){
             🗑
           </button>
         </div>
-        {qrUrl===url&&(
-          <div style={{textAlign:"center",padding:"8px 0"}}>
-            <img src={qrSrc(url)} alt="QRコード" style={{width:160,height:160,border:"1px solid #E2E8F0",borderRadius:6}}/>
-            <div style={{fontSize:10,color:"#94A3B8",marginTop:4}}>スマートフォンでスキャンしてください</div>
-            <a href={qrSrc(url)} download="qrcode.png"
-              style={{display:"inline-block",marginTop:4,fontSize:11,color:color,textDecoration:"underline",cursor:"pointer"}}>
-              📥 QR画像をダウンロード
-            </a>
-          </div>
-        )}
+        {qrUrl===url&&<QrBox url={url} color={color}/>}
       </div>
     );
   };
@@ -8683,6 +9234,24 @@ function UrlManageModal({classes,onClose}){
         </div>
 
         <div style={{overflowY:"auto",flex:1,padding:"16px 20px",display:"flex",flexDirection:"column",gap:20}}>
+
+          {/* 【v8_7_88】氏名の鍵 */}
+          <div style={{border:"1px solid #C7D2FE",background:"#EEF2FF",borderRadius:8,padding:"10px 12px",fontSize:12,color:"#1E3A5F",lineHeight:1.7}}>
+            <div style={{fontWeight:700,marginBottom:4}}>🔑 先生の氏名の鍵</div>
+            {isNameKey(nameKey)?(
+              <>
+                <div>先生の氏名は、鍵をかけて保存しています（学校の外のサービスには、氏名は置いていません）。下の閲覧 URL の <b>#k=</b> のうしろが鍵です。URL を開いた人だけが、氏名を見られます。</div>
+                <div style={{marginTop:4}}>鍵は、このブラウザにも覚えています。パソコンを変えたときなどのために、<b>鍵を控えておいてください</b>（先生だけが見られる場所に。チャットやメールには貼らない）。</div>
+                <div style={{marginTop:4}}>この版より前に配った URL には鍵がないため、先生の欄が「T01」などになります。<b>新しく発行して配り直してください。</b></div>
+                <button onClick={async()=>{await navigator.clipboard.writeText(nameKey);setKeyCopied(true);setTimeout(()=>setKeyCopied(false),2000);}}
+                  style={{marginTop:6,padding:"4px 12px",background:keyCopied?"#15803D":"#4338CA",color:"white",border:"none",borderRadius:5,cursor:"pointer",fontSize:11,fontWeight:700}}>
+                  {keyCopied?"✓ 鍵をコピーしました":"📋 鍵をコピーする（控える用）"}
+                </button>
+              </>
+            ):(
+              <div style={{color:"#B91C1C"}}>氏名の鍵がありません。画面の上の「🔑 鍵を入れる」から、鍵を入れてください。</div>
+            )}
+          </div>
 
           {/* 教員用URL */}
           <div>
@@ -9127,8 +9696,14 @@ function PeriodSwitcher({periodDefs,setPeriodDefs,activePeriodId,switchPeriod,ad
           ref={el=>{
             if(el&&ref.current){
               const r=ref.current.getBoundingClientRect();
-              el.style.top=(r.bottom+4)+"px";
-              el.style.left=r.left+"px";
+              // 【v8_7_63】画面の右端からはみ出さないよう左へ寄せる（v8_7_59 でこのボタンが右端に来て、メニューの右が欠けた）。
+              //   表示倍率（zoom）の内側なので、画面上の位置を倍率で割って指定する（以前は 100% 以外でずれていた）。
+              const z=el.currentCSSZoom||1;
+              el.style.left="0px"; // いったん左端に置いて、本来の幅を測る（右端に寄っていると、幅が縮んで測れる）
+              const w=el.getBoundingClientRect().width;
+              const left=Math.max(8,Math.min(r.left,document.documentElement.clientWidth-w-16)); // 縦のスクロールバーの内側に収める
+              el.style.top=((r.bottom+4)/z)+"px";
+              el.style.left=(left/z)+"px";
             }
           }}>
           <div style={{padding:"10px 14px 6px",borderBottom:"1px solid #F1F5F9",fontSize:11,fontWeight:700,color:"#94A3B8",letterSpacing:"0.05em"}}>
@@ -9609,9 +10184,118 @@ function SlotLine({line,api}){
   return<>{line.map((sg,j)=>typeof sg==="string"?<React.Fragment key={j}>{sg}</React.Fragment>:<SlotLink key={j} {...sg} api={api}/>)}</>;
 }
 
-function RotatePreviewOverlay({pieces,dateMode}){
+// 【v8_7_71】マスの「入れ物」。マスを描く関数（CellTD / MultiCell）は App の中で毎回作り直されるので、
+//   そのまま部品として使うと、React が「別の部品」と見なして、描き直しのたびに全マスの DOM を捨てて作り直していた
+//   （駒をつかんで動かす間、マウスが動くたびに表のマスすべて）。入れ物を1つ固定して、その中で描く関数を呼ぶ形にすると、
+//   マスの DOM は使い回され、変わったところだけが書き換わる。描く中身と判定は変えていない。
+function CellHost({render,...props}){return render(props);}
+
+// 【v8_7_69】週の小さな地図。1つの駒が、1週間のどこからどこへ動くかを小さな図で見せる（点線＝いまの場所、塗り＝動かしたあと）。
+//   表がどのビューでも、表示していない日への動きが見える。slot は {day,period} か {date,period}（date があれば曜日は日付から）。
+function MiniWeek({num,color,subject,from,to}){
+  const dayOf=sl=>sl?(sl.date?dowOf(sl.date):sl.day):null;
+  const fd=dayOf(from),td=dayOf(to);
+  const wk=sl=>sl?.date?getMon(sl.date):null;
+  const otherWeek=!!(wk(from)&&wk(to)&&wk(from)!==wk(to)); // 来週へ（から）動く
+  const offGrid=sl=>sl&&!DAYS.includes(dayOf(sl));         // 土日など、図に無い曜日
+  const cell={width:17,height:14,boxSizing:"border-box",borderRadius:2,display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,fontWeight:700,lineHeight:1};
+  return(
+    <div style={{display:"inline-flex",flexDirection:"column",alignItems:"flex-start",gap:2}}>
+      <div style={{display:"grid",gridTemplateColumns:`repeat(${DAYS.length},17px)`,gap:1}}>
+        {DAYS.map(d=><div key={d} style={{...cell,height:13,color:"#64748B",fontWeight:600}}>{d}</div>)}
+        {PERIODS.flatMap(pp=>DAYS.map(d=>{
+          const isF=fd===d&&Number(from?.period)===pp,isT=td===d&&Number(to?.period)===pp;
+          return<div key={d+pp} style={{...cell,
+            background:isT?color:isF?"white":"#E8EDF3",
+            border:isF&&!isT?`2px dashed ${color}`:"none",
+            color:isT?"white":color}}>{isT?(otherWeek?"▸":""):""}</div>;
+        }))}
+      </div>
+      <div style={{fontSize:11,color:"#334155",whiteSpace:"nowrap",maxWidth:92,overflow:"hidden",textOverflow:"ellipsis"}}>
+        <span style={{color,fontWeight:800}}>{num}</span> <b>{subject}</b>
+      </div>
+      {(otherWeek||offGrid(from)||offGrid(to))&&<div style={{fontSize:9,color:"#B45309",fontWeight:700}}>{otherWeek?"別の週へ":"土日を含む"}</div>}
+    </div>
+  );
+}
+// 【v8_7_69】案の中に並べる、駒ごとの週の小さな地図（pieces：[{entry,from,to}]。番号と色は矢印と同じ）
+function MiniWeekRow({pieces,onFocus}){
+  const cols=["#1D4ED8","#7C3AED","#065F46"];
+  return(
+    <div style={{display:"flex",flexWrap:"wrap",gap:10,alignItems:"flex-start",padding:"4px 0 2px"}}>
+      {pieces.map((pc,i)=>(
+        <div key={i} onMouseEnter={onFocus?()=>onFocus(i):undefined} onMouseLeave={onFocus?()=>onFocus(null):undefined}>
+          <MiniWeek num={"①②③④⑤⑥⑦⑧⑨"[i]||`(${i+1})`} color={cols[i%3]} subject={pc.entry?.subject||""} from={pc.from} to={pc.to}/>
+        </div>
+      ))}
+      <div style={{fontSize:10,color:"#64748B",lineHeight:1.6,alignSelf:"center"}}>点線＝いま<br/>塗り＝動かしたあと</div>
+    </div>
+  );
+}
+
+// 【v8_7_57】共通の駒カード。表の外にある駒は、どこでも「日時 → 教科 → 学級 → 先生」の同じ順・同じ形で出す。
+//   表示だけの部品（つかむ・落とすの処理は、呼び出す側の枠が今までどおり持つ）。
+function KomaLines({when,subject,cls,tch,whenColor}){
+  const line={maxWidth:"100%",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",lineHeight:1.25};
+  return(
+    <>
+      <div style={{...line,fontSize:10,color:whenColor||"#64748B"}}>{when||"\u3000"}</div>
+      <div style={{...line,fontSize:12,fontWeight:700,color:"#1E293B"}}>{subject}</div>
+      <div style={{...line,fontSize:11,color:"#334155"}}>{cls}</div>
+      <div style={{...line,fontSize:11,color:"#475569"}}>{tch}</div>
+    </>
+  );
+}
+
+// 【v8_7_53】ドラッグ中の説明。乗せているマスのすぐ下に出す（下に入らないときは上）。
+//   表の枠（横スクロールの箱）や表示倍率（zoom）の影響を受けないよう、document.body 直下に描く。
+//   位置を測るのは、乗せているマスか文言が変わったときだけ（マウスが動くたびには測らない）。
+function DragTip({hk,zoom,bg,children}){
+  const ref=useRef(null);
+  const last=useRef("");
+  const[pos,setPos]=useState(null);
+  useEffect(()=>{
+    const el=ref.current;if(!el)return;
+    const key=hk+"|"+el.textContent+"|"+zoom;
+    if(key===last.current)return;
+    last.current=key;
+    let td=null;
+    try{td=document.querySelector(`td[data-hk="${CSS.escape(String(hk))}"]`);}catch(_){}
+    if(!td||!el.textContent){setPos(null);return;}
+    const r=td.getBoundingClientRect(),w=el.offsetWidth,h=el.offsetHeight;
+    const left=Math.max(8,Math.min(r.left+r.width/2-w/2,window.innerWidth-w-8));
+    const below=r.bottom+4;
+    const top=(below+h>window.innerHeight-44)?Math.max(4,r.top-h-4):below; // 下の帯（40px）にかかるときは、マスの上へ
+    setPos({hk,left,top});
+  });
+  const show=pos&&pos.hk===hk;
+  return createPortal(
+    <div ref={ref} style={{position:"fixed",left:show?pos.left:0,top:show?pos.top:0,visibility:show?"visible":"hidden",
+      background:bg,color:"white",borderRadius:6,padding:"6px 12px",fontSize:Math.max(11,Math.round(13*zoom)),fontWeight:600,whiteSpace:"nowrap", /* 【v8_7_54】表示倍率に合わせて文字も縮める（下限11px） */
+      maxWidth:"calc(100vw - 16px)",boxSizing:"border-box",overflow:"hidden",textOverflow:"ellipsis",
+      fontFamily:"'Noto Sans JP','Hiragino Sans',sans-serif",
+      zIndex:9997,boxShadow:"0 4px 12px rgba(0,0,0,0.25)",pointerEvents:"none"}}>
+      {children}
+    </div>,
+    document.body
+  );
+}
+
+function RotatePreviewOverlay({pieces,dateMode,whoOf,focus=null}){
   const[geo,setGeo]=useState(null);
   const colors=["#1D4ED8","#7C3AED","#065F46"];
+  const elsRef=useRef(null),showRef=useRef(null);
+  // 【v8_7_75】案の中の1つの駒に乗せたら（focus）、その駒の「元のマス」と「行き先のマス」が見える位置まで、表を送る。
+  //   入りきらないときは、行き先のマスを優先する。先生・学級の表が切り替わる場合があるので、少し待ってから位置を測る。
+  useEffect(()=>{
+    if(focus==null)return;
+    const t=setTimeout(()=>{
+      const o=elsRef.current&&elsRef.current[focus];if(!o||!showRef.current)return;
+      const live=x=>x&&x.isConnected?x:null;
+      showRef.current([live(o.from),live(o.to)],live(o.to)||live(o.from));
+    },260);
+    return()=>clearTimeout(t);
+  },[focus,pieces]);
   useEffect(()=>{
     let raf=0,last="",stop=false;
     // 【v8_7_42】先生・学級が一致するセルが無いとき（授業者別ビューで別の先生の駒、学級別ビューで別の学級の駒）は、
@@ -9639,39 +10323,76 @@ function RotatePreviewOverlay({pieces,dateMode}){
     const pick=(o,k,i)=>{o[k]=findTd(pieces[i][k],pieces[i].entry);o[k+"O"]=lastOther;};
     const els=pieces.map((pc,i)=>{const o={};pick(o,"from",i);pick(o,"to",i);return o;});
     // 【v8_7_40】動く駒が時間割の横スクロールの外にあるときは、見える位置まで自動で横スクロールする（候補に乗せた時に1回）
-    //   全部が入る幅なら全部が見える位置へ、入りきらないなら①の駒の元の位置を左端に合わせる。左は固定の「時限」列のぶん余白をとる。
-    try{
-      const tds=els.flatMap(o=>[o.from,o.to]).filter(Boolean);
-      let sc=tds[0]?.parentElement||null;
-      while(sc&&sc!==document.body){
-        const ox=getComputedStyle(sc).overflowX;
-        if((ox==="auto"||ox==="scroll")&&sc.scrollWidth>sc.clientWidth+1)break;
-        sc=sc.parentElement;
-      }
-      if(tds.length&&sc&&sc!==document.body){
-        const z=sc.currentCSSZoom||1;                       // 表示倍率（画面上の長さ → スクロール量への換算用）
-        const cr=sc.getBoundingClientRect();
-        const rs=tds.map(t=>t.getBoundingClientRect());
-        const L=Math.min(...rs.map(r=>r.left)),R=Math.max(...rs.map(r=>r.right));
-        const padL=90*z,padR=16*z;
-        let dx=0;
-        if(R-L<=cr.width-padL-padR){
-          if(L<cr.left+padL)dx=L-(cr.left+padL);
-          else if(R>cr.right-padR)dx=R-(cr.right-padR);
-        }else{
-          const f=(els[0].from||tds[0]).getBoundingClientRect();
-          dx=f.left-(cr.left+padL);
+    //   全部が入る幅なら全部が見える位置へ、入りきらないなら first（①の駒の元の位置など）を左端に合わせる。左は固定の「時限」列のぶん余白をとる。
+    // 【v8_7_75】関数にして、案の中の1つの駒に乗せたとき（focus）にも使う。縦にも、画面の外なら見える位置までページを送る。
+    const showCells=(tds,first)=>{
+      try{
+        tds=tds.filter(Boolean);if(!tds.length)return;
+        let sc=tds[0].parentElement||null;
+        while(sc&&sc!==document.body){
+          const ox=getComputedStyle(sc).overflowX;
+          if((ox==="auto"||ox==="scroll")&&sc.scrollWidth>sc.clientWidth+1)break;
+          sc=sc.parentElement;
         }
-        if(Math.abs(dx)>2)sc.scrollBy({left:dx/z,behavior:"smooth"});
-      }
-    }catch(_){}
+        if(sc&&sc!==document.body){
+          const z=sc.currentCSSZoom||1;                       // 表示倍率（画面上の長さ → スクロール量への換算用）
+          const cr=sc.getBoundingClientRect();
+          const rs=tds.map(t=>t.getBoundingClientRect());
+          const L=Math.min(...rs.map(r=>r.left)),R=Math.max(...rs.map(r=>r.right));
+          const padL=90*z,padR=16*z;
+          let dx=0;
+          if(R-L<=cr.width-padL-padR){
+            if(L<cr.left+padL)dx=L-(cr.left+padL);
+            else if(R>cr.right-padR)dx=R-(cr.right-padR);
+          }else{
+            const f=(first||tds[0]).getBoundingClientRect();
+            dx=f.left-(cr.left+padL);
+          }
+          if(Math.abs(dx)>2)sc.scrollBy({left:dx/z,behavior:"smooth"});
+        }
+        // 縦：上はヘッダーと表の見出し、下は下の帯に隠れない位置へ
+        const rs2=tds.map(t=>t.getBoundingClientRect());
+        const T=Math.min(...rs2.map(r=>r.top)),B=Math.max(...rs2.map(r=>r.bottom));
+        const topPad=150,botPad=56,vh=window.innerHeight;
+        let dy=0;
+        if(B-T<=vh-topPad-botPad){
+          if(T<topPad)dy=T-topPad;
+          else if(B>vh-botPad)dy=B-(vh-botPad);
+        }else{
+          const f=(first||tds[0]).getBoundingClientRect();
+          if(f.top<topPad||f.bottom>vh-botPad)dy=f.top-topPad;
+        }
+        if(Math.abs(dy)>2)window.scrollBy({top:dy,behavior:"smooth"});
+      }catch(_){}
+    };
+    elsRef.current=els;showRef.current=showCells;
+    showCells(els.flatMap(o=>[o.from,o.to]),els[0]&&els[0].from);
+    const scCache=new Map();
     let frame=0;
     const tick=()=>{
       if(stop)return;
       // 表示する日を切り替えた時など、枠が見つからない/消えた場合は少し間隔をあけて探し直す
       if(++frame%10===0)els.forEach((o,i)=>{if(!o.from||!o.from.isConnected)pick(o,"from",i);if(!o.to||!o.to.isConnected)pick(o,"to",i);});
       const g=els.map(o=>{
-        const r=(el,other)=>{if(!el||!el.isConnected)return null;const b=el.getBoundingClientRect();return{x:Math.round(b.left),y:Math.round(b.top),w:Math.round(b.width),h:Math.round(b.height),other:!!other};};
+        // 【v8_7_75】表の横スクロールで隠れているマス（左の固定列の下・表の枠の外・画面の外）は「見えていない」として扱う。
+        //   以前は隠れているマスの位置にも枠や文字を描き、先生名の列や、表の外・下の帯の上にはみ出していた（1週間まとめての表で目立つ）。
+        //   見えていない行き先は、今までどおり下の「画面に出ていない移動先」に文字で出る。
+        const visBox=el=>{
+          let sc=scCache.get(el);
+          if(sc===undefined){sc=el.parentElement;
+            while(sc&&sc!==document.body){const ox=getComputedStyle(sc).overflowX;if(ox==="auto"||ox==="scroll")break;sc=sc.parentElement;}
+            scCache.set(el,sc||null);} // 毎コマ探し直さないよう、マスごとに覚えておく
+          const vw=document.documentElement.clientWidth,vh=window.innerHeight-40; // 下の帯（40px）の上まで
+          if(!sc||sc===document.body)return{l:0,r:vw,t:0,b:vh};
+          const cr=sc.getBoundingClientRect();
+          const st=el.parentElement&&el.parentElement.firstElementChild; // その行の左端（固定の「時限」「授業者」の列）
+          const sw=st&&st!==el&&getComputedStyle(st).position==="sticky"?st.getBoundingClientRect().width:0;
+          return{l:Math.max(0,cr.left+sw),r:Math.min(vw,cr.right),t:0,b:vh};
+        };
+        const r=(el,other)=>{if(!el||!el.isConnected)return null;const b=el.getBoundingClientRect();
+          const v=visBox(el);const cx=b.left+b.width/2,cy=b.top+b.height/2;
+          if(cx<v.l||cx>v.r||cy<v.t||cy>v.b)return null; // マスの中心が見えていなければ描かない
+          return{x:Math.round(b.left),y:Math.round(b.top),w:Math.round(b.width),h:Math.round(b.height),other:!!other};};
         return{from:r(o.from,o.fromO),to:r(o.to,o.toO)};
       });
       const key=JSON.stringify(g);
@@ -9684,47 +10405,56 @@ function RotatePreviewOverlay({pieces,dateMode}){
   if(!geo||geo.length!==pieces.length)return null; // 【v8_7_40】駒数が合わない（切り替え直後）は描かない
   const c=r=>({x:r.x+r.w/2,y:r.y+r.h/2});
   const missing=[];
-  const parts=geo.map((g,i)=>{
+  // 【v8_7_58】描く順を「枠 → 矢印 → 文字」にする（以前は駒ごとに全部を描いていて、後の駒の枠や矢印が、前の駒の文字に重なった）。
+  //   文字には白いふちを付け、矢印が下を通っても読めるようにする。出発のマスには「ここから」、行き先には「ここへ移動」と書く。
+  const boxes=[],arrows=[],labels=[];
+  const halo={paintOrder:"stroke",stroke:"white",strokeWidth:4,strokeLinejoin:"round"};
+  geo.forEach((g,i)=>{
     const pc=pieces[i],col=colors[i%3],n="①②③④⑤⑥⑦⑧⑨"[i]||`(${i+1})`; // 【v8_7_40】玉突きの4駒以上にも対応
+    const who=pc.who||(whoOf?whoOf(pc.entry):"");
+    const op=(focus==null||focus===i)?1:0.15; // 【v8_7_69】案の行に乗せている間は、その駒だけ濃く、ほかは薄く（1手ずつ見る）
     if(!g.to)missing.push(`${n}${pc.entry.subject||""}→${pc.toLabel||"別の場所"}`);
-    return(
-      <g key={i}>
-        {g.from&&<rect x={g.from.x+2} y={g.from.y+2} width={g.from.w-4} height={g.from.h-4} rx={6} fill={col+"22"} stroke={col} strokeWidth={3}/>}
-        {g.from&&<g><circle cx={g.from.x+14} cy={g.from.y+14} r={11} fill={col}/><text x={g.from.x+14} y={g.from.y+18.5} textAnchor="middle" fontSize={13} fontWeight={700} fill="white">{i+1}</text></g>}
-        {g.to&&<g>
-          <rect x={g.to.x+4} y={g.to.y+4} width={g.to.w-8} height={g.to.h-8} rx={6} fill="white" fillOpacity={0.82} stroke={col} strokeWidth={2.5} strokeDasharray="6 4"/>
-          <text x={g.to.x+g.to.w/2} y={g.to.y+g.to.h/2-2} textAnchor="middle" fontSize={13} fontWeight={700} fill={col}>{n}{pc.entry.subject||""}</text>
-          <text x={g.to.x+g.to.w/2} y={g.to.y+g.to.h/2+14} textAnchor="middle" fontSize={10} fill={col}>{g.to.other?(pc.who?`（${pc.who}）`:"（別の授業）"):"ここに移動"}</text>
-        </g>}
-        {g.from&&g.to&&(()=>{
-          const a=c(g.from),b=c(g.to);
-          const dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy)||1;
-          const ux=dx/len,uy=dy/len;
-          // 矢じりが行き先の枠の中に収まるよう少し手前で止める
-          const ex=b.x-ux*Math.min(g.to.w,g.to.h)*0.28,ey=b.y-uy*Math.min(g.to.w,g.to.h)*0.28;
-          const mx=(a.x+ex)/2-uy*Math.min(60,len*0.18),my=(a.y+ey)/2+ux*Math.min(60,len*0.18);
-          return<path d={`M${a.x},${a.y} Q${mx},${my} ${ex},${ey}`} fill="none" stroke={col} strokeWidth={3.5} strokeLinecap="round" markerEnd={`url(#rp-arrow-${i%3})`}/>; /* 【v8_7_46】4つ目以降の駒も矢じりを出す */
-        })()}
-      </g>
-    );
+    if(g.from)boxes.push(<rect key={"f"+i} opacity={op} x={g.from.x+2} y={g.from.y+2} width={g.from.w-4} height={g.from.h-4} rx={6} fill={col+"22"} stroke={col} strokeWidth={3}/>);
+    if(g.to)boxes.push(<rect key={"t"+i} opacity={op} x={g.to.x+4} y={g.to.y+4} width={g.to.w-8} height={g.to.h-8} rx={6} fill="white" fillOpacity={0.82} stroke={col} strokeWidth={2.5} strokeDasharray="6 4"/>);
+    if(g.from&&g.to){
+      const a=c(g.from),b=c(g.to);
+      const dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy)||1;
+      const ux=dx/len,uy=dy/len;
+      // 矢じりが行き先の枠の中に収まるよう少し手前で止める
+      const ex=b.x-ux*Math.min(g.to.w,g.to.h)*0.28,ey=b.y-uy*Math.min(g.to.w,g.to.h)*0.28;
+      const mx=(a.x+ex)/2-uy*Math.min(60,len*0.18),my=(a.y+ey)/2+ux*Math.min(60,len*0.18);
+      arrows.push(<path key={"a"+i} opacity={op} d={`M${a.x},${a.y} Q${mx},${my} ${ex},${ey}`} fill="none" stroke={col} strokeWidth={3.5} strokeLinecap="round" markerEnd={`url(#rp-arrow-${i%3})`}/>); /* 【v8_7_46】4つ目以降の駒も矢じりを出す */
+    }
+    if(g.from){
+      const wide=g.from.w>=96; // マスが狭いときは番号だけ
+      labels.push(wide
+        ?<g key={"fl"+i} opacity={op}><rect x={g.from.x+3} y={g.from.y+3} width={78} height={20} rx={10} fill={col}/><text x={g.from.x+42} y={g.from.y+17.5} textAnchor="middle" fontSize={12} fontWeight={700} fill="white">{n} ここから</text></g>
+        :<g key={"fl"+i} opacity={op}><circle cx={g.from.x+14} cy={g.from.y+14} r={11} fill={col}/><text x={g.from.x+14} y={g.from.y+18.5} textAnchor="middle" fontSize={13} fontWeight={700} fill="white">{i+1}</text></g>);
+    }
+    if(g.to)labels.push(
+      <g key={"tl"+i} opacity={op}>
+        <text x={g.to.x+g.to.w/2} y={g.to.y+g.to.h/2+2} textAnchor="middle" fontSize={13} fontWeight={700} fill={col} style={halo}>{n}{pc.entry.subject||""}</text>
+        <text x={g.to.x+g.to.w/2} y={g.to.y+g.to.h/2+17} textAnchor="middle" fontSize={11} fontWeight={600} fill={col} style={halo}>{g.to.other?(who?`（${who}）`:"（別の授業）"):"ここへ移動"}</text>
+      </g>);
   });
   // 【v8_7_40】表示倍率（zoom）の内側に描くと位置がずれるため、document.body 直下に描く（座標は画面上の実際の位置）
   return createPortal(
     <>
       <svg className="rp-overlay" style={{position:"fixed",inset:0,width:"100vw",height:"100vh",pointerEvents:"none",zIndex:650}}>
         <defs>{colors.map((col,i)=><marker key={i} id={`rp-arrow-${i}`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill={col}/></marker>)}</defs>
-        {parts}
+        {boxes}{arrows}{labels}
       </svg>
-      {missing.length>0&&<div style={{position:"fixed",left:"50%",bottom:16,transform:"translateX(-50%)",zIndex:651,pointerEvents:"none",background:"#1E293B",color:"white",fontSize:12,padding:"6px 14px",borderRadius:8,maxWidth:"90vw"}}>画面に出ていない移動先：{missing.join(" ／ ")}</div>}
+      {missing.length>0&&<div style={{position:"fixed",left:"50%",bottom:48,/* 【v8_7_53】下の帯（40px）の上に出す */transform:"translateX(-50%)",zIndex:651,pointerEvents:"none",background:"#1E293B",color:"white",fontSize:12,padding:"6px 14px",borderRadius:8,maxWidth:"90vw"}}>画面に出ていない移動先：{missing.join(" ／ ")}</div>}
     </>,
     document.body
   );
 }
 
 // ── 【v8_7_46】🧭 行き先の提案パネル（右側）。案に乗せると時間割の上に①②③…の矢印、「この案で実行」で動かす ──
-function DestPanel({dest,classes,teachers,dateMode,slotApi,onExec,onClose,onSearchNext}){
+function DestPanel({dest,classes,teachers,dateMode,slotApi,onExec,onClose,onSearchNext,onFindSubst}){
   const{target,cands,searching,timeUp,noLesson,A,linkBroken,nextWeek,triedNext}=dest;
   const[hov,setHov]=useState(null);
+  const[foc,setFoc]=useState(null); // 【v8_7_69】案の中で、いま乗せている駒の行（その駒の矢印だけ濃くする）
   useEffect(()=>()=>{slotApi&&slotApi.leave();},[]);
   const cn=id=>(classes||[]).find(c=>c.id===id)?.name||id;
   const COL=["#1D4ED8","#7C3AED","#065F46"]; // 時間割上の矢印と同じ色の順
@@ -9760,6 +10490,14 @@ function DestPanel({dest,classes,teachers,dateMode,slotApi,onExec,onClose,onSear
               style={{padding:"9px 12px",background:"#ECFEFF",border:"2px solid #67E8F9",borderRadius:8,cursor:"pointer",textAlign:"left"}}>
               <div style={{fontWeight:700,fontSize:13,color:"#0E7490"}}>📅 来週も探す</div>
               <div style={{fontSize:11,color:"#64748B",marginTop:2}}>来週の時間へ動かす案（来週の授業を今週の空いた時間へ回す入れ替えなど）を探します。</div>
+            </button>
+          )}
+          {/* 【v8_7_62】行き先が無いときは、ここから補欠の先生を探せる（同じマスの「授業の設定」を、補欠の一覧を開いた状態で開く） */}
+          {!searching&&!noLesson&&cands.length===0&&dateMode&&target?.from?.date&&onFindSubst&&(
+            <button onClick={onFindSubst}
+              style={{padding:"9px 12px",background:"#FEF2F2",border:"2px solid #FCA5A5",borderRadius:8,cursor:"pointer",textAlign:"left"}}>
+              <div style={{fontWeight:700,fontSize:13,color:"#B91C1C"}}>👤 補欠の先生を探す</div>
+              <div style={{fontSize:11,color:"#64748B",marginTop:2}}>動かせる行き先が無いときに。この時間に入れる先生の一覧を開きます。</div>
             </button>
           )}
           {!searching&&nextWeek&&cands.length>0&&(
@@ -9799,8 +10537,10 @@ function DestPanel({dest,classes,teachers,dateMode,slotApi,onExec,onClose,onSear
             <div key={c.id} onMouseEnter={()=>setHov(i)} onMouseMove={()=>{if(hov!==i)setHov(i);}} onMouseLeave={()=>setHov(null)}
               style={{border:hov===i?"2px solid #0E7490":"2px solid #E2E8F0",borderRadius:10,padding:"8px 12px",display:"flex",flexDirection:"column",gap:6}}>
               <div style={{fontSize:12,fontWeight:800,color:"#0E7490"}}>案{i+1}：<SlotLink slot={c.to} entry={main} kind="to" api={slotApi}/> へ（{c.cost}コマ変更）</div>
+              <MiniWeekRow pieces={c.moves} onFocus={setFoc}/>
               {c.moves.map((m,k)=>{const col=COL[k%3];return(
-                <div key={k} style={{display:"flex",alignItems:"center",flexWrap:"wrap",columnGap:6,rowGap:2,fontSize:12,color:"#334155",whiteSpace:"nowrap"}}>
+                <div key={k} onMouseEnter={()=>{setFoc(k);slotApi&&slotApi.show&&slotApi.show(m.from,m.entry);}} onMouseLeave={()=>{setFoc(null);slotApi&&slotApi.unshow&&slotApi.unshow();}}
+                  style={{display:"flex",alignItems:"center",flexWrap:"wrap",columnGap:6,rowGap:2,fontSize:12,color:"#334155",whiteSpace:"nowrap",borderRadius:4,background:hov===i&&foc===k?"#ECFEFF":"transparent"}}>
                   <span style={{background:col,color:"white",borderRadius:"50%",width:16,height:16,fontSize:10,fontWeight:700,display:"inline-flex",alignItems:"center",justifyContent:"center",flexShrink:0}}>{k+1}</span>
                   <b style={{color:"#1E293B"}}>{m.entry.subject}</b>
                   <span style={{color:"#64748B",fontSize:11}}>{(m.entry.classIds||[]).map(cn).join("・")}</span>
@@ -9825,7 +10565,7 @@ function DestPanel({dest,classes,teachers,dateMode,slotApi,onExec,onClose,onSear
           <button onClick={onClose} style={{padding:"9px 20px",background:"#F1F5F9",color:"#64748B",border:"none",borderRadius:7,cursor:"pointer",fontSize:13,fontWeight:700}}>閉じる</button>
         </div>
       </div>
-      {hov!=null&&cands[hov]&&<RotatePreviewOverlay dateMode={dateMode} pieces={pieces(hov)}/>}
+      {hov!=null&&cands[hov]&&<RotatePreviewOverlay dateMode={dateMode} pieces={pieces(hov)} focus={foc}/>}
     </>
   );
 }
@@ -9833,6 +10573,7 @@ function DestPanel({dest,classes,teachers,dateMode,slotApi,onExec,onClose,onSear
 function ChainSwapModal({chainModal,base,dateMode,classes,teachers,executeChainSwap,viewDate,onJumpDate,canJumpDate,viewDay,onJumpDay,slotApi,onClose}){
   const{srcEntry,srcDc,tgtEntry,tgtDc,candidates,execDirect,via}=chainModal; // via: 空きセルで重なる授業(tgtEntry)をどかす形【v8_7_40】
   const[hov,setHov]=useState(null); // 【v8_7_38】マウスを乗せている候補の番号
+  const[foc,setFoc]=useState(null); // 【v8_7_69】候補の中で、いま乗せている駒の行（その駒の矢印だけ濃くする）
   // 【v8_7_42】「〇曜〇限」は共通部品 SlotLink（乗せて点滅、0.3秒止めるかクリックでその場所を表示）。閉じたら点滅を消す
   useEffect(()=>()=>{slotApi&&slotApi.leave();},[]);
   const cn=id=>classes.find(c=>c.id===id)?.name||id;
@@ -9921,11 +10662,17 @@ function ChainSwapModal({chainModal,base,dateMode,classes,teachers,executeChainS
                       {/* 【v8_7_40】右パネル（幅400）に収まるよう、行は折り返し可・実行ボタンは下に置く */}
                       <div style={{display:"flex",flexDirection:"column",gap:8}}>
                         <div style={{minWidth:0,display:"flex",flexDirection:"column",gap:4}}>
+                          {/* 【v8_7_58】見出し：「行き先の提案」と同じ形。①の行はどの案も同じなので、案ごとに違うところ（②の行き先）を見出しにする */}
+                          <div style={{fontSize:12,fontWeight:800,color:"#065F46"}}>案{i+1}：{tgtEntry?.subject||""}を {slotLabel(cEntry,cDc)} へ（3コマ変更）</div>
+                          <MiniWeekRow pieces={[{entry:srcEntry,from:srcDc,to:tgtDc},{entry:tgtEntry,from:tgtDc,to:cDc},{entry:cEntry,from:cDc,to:srcDc}]} onFocus={setFoc}/>
                           {[[srcEntry,srcDc,tgtDc,"#1D4ED8"],[tgtEntry,tgtDc,cDc,"#7C3AED"],[cEntry,cDc,srcDc,"#065F46"]].map(([en,from,to,col],k)=>(
-                            <div key={k} style={{display:"flex",alignItems:"center",flexWrap:"wrap",columnGap:6,rowGap:2,fontSize:12,color:"#334155",whiteSpace:"nowrap"}}>
+                            <div key={k} onMouseEnter={()=>{setFoc(k);slotApi&&slotApi.show&&slotApi.show(from,en);}} onMouseLeave={()=>{setFoc(null);slotApi&&slotApi.unshow&&slotApi.unshow();}}
+                              style={{display:"flex",alignItems:"center",flexWrap:"wrap",columnGap:6,rowGap:2,fontSize:12,color:"#334155",whiteSpace:"nowrap",borderRadius:4,background:hov===i&&foc===k?"#ECFDF5":"transparent"}}>
                               <span style={{background:col,color:"white",borderRadius:"50%",width:16,height:16,fontSize:10,fontWeight:700,display:"inline-flex",alignItems:"center",justifyContent:"center",flexShrink:0}}>{k+1}</span>
                               <b style={{color:"#1E293B"}}>{en.subject}</b>
                               <span style={{color:"#64748B",fontSize:11,overflow:"hidden",textOverflow:"ellipsis"}}>{(en.classIds||[]).map(c=>cn(c)).join("・")}</span>
+                              {/* 【v8_7_58】先生も出す（「行き先の提案」と同じ：教科・学級・先生の順） */}
+                              {(en.teacherIds||[]).length>0&&<span style={{color:"#64748B",fontSize:11}}>（{(en.teacherIds||[]).map(t=>tn(t)).join("・")}先生）</span>}
                               <SlotLink slot={from} entry={en} kind="from" api={slotApi} label={slotLabel(en,from)} style={{color:"#94A3B8",fontSize:11}}/>
                               <span style={{color:col,fontWeight:700}}>→</span>
                               <SlotLink slot={to} entry={en} kind="to" api={slotApi} label={slotLabel(en,to)} style={{color:col,fontSize:11,fontWeight:600}}/>
@@ -9980,7 +10727,7 @@ function ChainSwapModal({chainModal,base,dateMode,classes,teachers,executeChainS
           </button>
         </div>
       </div>
-      {hov!=null&&candidates[hov]&&<RotatePreviewOverlay dateMode={dateMode} pieces={rotPieces(hov)}/>}
+      {hov!=null&&candidates[hov]&&<RotatePreviewOverlay dateMode={dateMode} pieces={rotPieces(hov)} focus={foc} whoOf={e=>{const t=(e?.teacherIds||[]).map(x=>tn(x)).filter(Boolean).join("・");return t?t+"先生":"";}}/>}
     </>
   );
 }
@@ -10630,7 +11377,7 @@ function AdminManagerModal({currentEmail,onClose}){
           <div style={{display:"flex",gap:8,marginBottom:8}}>
             <input value={input} onChange={e=>setInput(e.target.value)}
               onKeyDown={e=>{if(e.key==="Enter")handleAdd();}}
-              placeholder="例: teacher@tonami-city.ed.jp"
+              placeholder={"例: "+EMAIL_EXAMPLE}
               style={{flex:1,padding:"9px 12px",border:"1.5px solid #CBD5E1",borderRadius:8,fontSize:13}}/>
             <button onClick={handleAdd} disabled={busy}
               style={{padding:"9px 18px",background:"#0F766E",color:"#fff",border:"none",borderRadius:8,
@@ -10682,6 +11429,7 @@ function AdminManagerModal({currentEmail,onClose}){
 function ConflictTrialPanel({modal,classes,teachers,dateMode,slotApi,onClose,onUndo,onMinimizeChange,onFindOtherDest}){
   // 【v8_7_40】候補にマウスを乗せている間、動く駒の番号と矢印を時間割の上に描く（3コマ回転と同じ RotatePreviewOverlay）
   const[arrowPieces,setArrowPieces]=React.useState(null);
+  const[arrowFocus,setArrowFocus]=React.useState(null); // 【v8_7_69】玉突きの案の中で、いま乗せている駒（その矢印だけ濃くする）
   const{srcEntry,srcDc,tgtDc,hasClassConflict,hasTeacherConflict,conflictItems,
         onForce,onMoveConflict,onPreviewConflict,onPreviewChainConflict,onConfirmAfterPreview,
         onResolveConflictOnly,onResolveChainOnly,onPlaceMain,onApplyResolved,
@@ -10755,7 +11503,7 @@ function ConflictTrialPanel({modal,classes,teachers,dateMode,slotApi,onClose,onU
   };
 
   const conflictColor=hasClassConflict&&hasTeacherConflict?'#7C3AED':hasClassConflict?'#DC2626':'#D97706';
-  const conflictTitle=hasClassConflict&&hasTeacherConflict?'学級・先生が重複':hasClassConflict?'学級が重複':'先生が重複';
+  const conflictTitle=hasClassConflict&&hasTeacherConflict?'学級・先生の重複':hasClassConflict?'学級の重複':'先生の重複'; /* 【v8_7_58】「学級が重複が発生します」→「学級の重複が発生します」 */
 
   // 重複相手は必ずドロップ先と同じスロットにいるため、ドロップ先(tgtDc)の日付・時限を使う
   // （base エントリには date が無いため item.entry.date を使うと undefined になり相手が消えない）
@@ -10790,7 +11538,7 @@ function ConflictTrialPanel({modal,classes,teachers,dateMode,slotApi,onClose,onU
     const ps=[];
     if(srcEntry)ps.push(pieceOf(srcEntry,srcDc,tgtDc));
     ps.push(pieceOf(item.entry,tgtDc,toSlot));
-    (steps||[]).forEach(st=>ps.push(pieceOf(st.entry,st.from,st.to)));
+    [...(steps||[])].reverse().forEach(st=>ps.push(pieceOf(st.entry,st.from,st.to))); // 【v8_7_65】一覧と同じ順（番号をそろえる）
     return ps;
   };
   // この連鎖手で動く全駒の出発/到着セルを列挙（主役＋重複相手＋玉突き各手）
@@ -10908,7 +11656,7 @@ function ConflictTrialPanel({modal,classes,teachers,dateMode,slotApi,onClose,onU
     <>
       {/* 移動する駒の情報 */}
       <div style={{background:'#EFF6FF',borderRadius:8,padding:'10px 14px',fontSize:12,marginBottom:14}}>
-        <div style={{color:'#1D4ED8',fontWeight:700,marginBottom:3}}>移動する駒</div>
+        <div style={{color:'#1D4ED8',fontWeight:700,marginBottom:3,display:'flex',alignItems:'center',gap:6}}><span style={{background:'#1D4ED8',color:'white',borderRadius:'50%',width:16,height:16,fontSize:10,fontWeight:700,display:'inline-flex',alignItems:'center',justifyContent:'center'}}>1</span>移動する駒</div>
         <div style={{color:'#1E293B',fontWeight:600}}>{entryLabel(srcEntry)}</div>
         <div style={{color:'#64748B',marginTop:2,fontSize:11}}>
           <SlotLink slot={normSlot(srcDc)} entry={srcEntry} kind="from" api={slotApi} label={slotLabel(srcDc)} style={{fontWeight:700}}/>
@@ -10933,7 +11681,20 @@ function ConflictTrialPanel({modal,classes,teachers,dateMode,slotApi,onClose,onU
           //   以前は重ならなくても除外していたため、ドラッグ中は「どかして解消」なのに、パネルでは空きが無いと出ていた。
           const ovlE=(a,b)=>(a.classIds||[]).some(c=>(b.classIds||[]).includes(c))||(a.teacherIds||[]).some(t=>(b.teacherIds||[]).includes(t));
           const usedKeys=new Set(Object.entries(resolvedMap).filter(([k])=>Number(k)!==i&&conflictItems[Number(k)]&&ovlE(conflictItems[Number(k)].entry,item.entry)).map(([,r])=>`${r.slot.day||''}-${r.slot.date||''}-${r.slot.period}`));
-          const cands=(item.moveCandidates||[]).filter(s=>!usedKeys.has(`${s.day||''}-${s.date||''}-${s.period}`));
+          const candsAll=(item.moveCandidates||[]).filter(s=>!usedKeys.has(`${s.day||''}-${s.date||''}-${s.period}`));
+          // 【v8_7_52】基本原則：どの学級にも「授業の無い時間」を新しく作らない。
+          //   ①重複相手の学級が、主役の学級に含まれること（含まれない学級は、主役が来ても空いてしまう）
+          //   ②主役が抜けて空いた時間（★）を埋める必要がある相手は、★へ動かすこと（ほかの空き時間へ動かすと★が空いたままになる）
+          //   ★はほかの相手がすでに埋めていれば不要。これに合わない空きスロットは、ふだんは出さない（「それでも見る」で出す）。
+          const sameSlotP=(a,b)=>a&&b&&((a.date&&b.date)?a.date===b.date:a.day===b.day)&&a.period===b.period;
+          const mainC=srcEntry?.classIds||[];
+          const subMain=(item.entry.classIds||[]).every(c=>mainC.includes(c));
+          const holeS=item._holeAll?.slot||null;
+          const filledByOthers=new Set(Object.entries(resolvedMap).filter(([k])=>Number(k)!==i).flatMap(([k,r])=>{const it2=conflictItems[Number(k)];return it2&&holeS&&sameSlotP(r.slot,holeS)?(it2.entry.classIds||[]):[];}));
+          const needS=(item._holeAll?.cids||[]).some(c=>!filledByOthers.has(c)&&(item.entry.classIds||[]).includes(c));
+          const cleanSlot=slot=>subMain&&(!needS||sameSlotP(slot,holeS));
+          const nDirtyDirect=candsAll.filter(sl=>!cleanSlot(sl)).length;
+          const cands=showDirtyIdx[i]?candsAll:candsAll.filter(cleanSlot);
           const chainAll=[...(item.chainCandidates||[]),...(deepByIdx[i]||[])]; // 通常＋深い探索の候補
           return(
           <div key={item.entry.id||i} style={{
@@ -10988,13 +11749,14 @@ function ConflictTrialPanel({modal,classes,teachers,dateMode,slotApi,onClose,onU
               <div style={{fontSize:11,color:'#94A3B8',padding:'4px 0'}}>空き時限が見つかりませんでした</div>
             )}
             {/* 【v8_7_46】完全に解消しない案（空きができる・重複が残る）は、ふだんは出さない（「それでも見る」で出す） */}
-            {!resolved&&chainAll.length>0&&(()=>{
-              const nDirty=chainAll.filter(cc=>cc._verify&&!cc._verify.ok).length;
-              const nClean=chainAll.length-nDirty;
+            {!resolved&&(chainAll.length>0||nDirtyDirect>0)&&(()=>{
+              const nDirtyChain=chainAll.filter(cc=>cc._verify&&!cc._verify.ok).length;
+              const nClean=chainAll.length-nDirtyChain;
+              const nDirty=nDirtyChain+nDirtyDirect;
               if(nDirty===0||showDirtyIdx[i])return null;
               return(
                 <div style={{fontSize:11,color:'#64748B',marginTop:10,display:'flex',alignItems:'center',gap:8,flexWrap:'wrap'}}>
-                  <span>{nClean===0?'🧩 完全に解消できる玉突きの案はありません。':''}空きや重複が出る玉突きの案（{nDirty}件）は出していません。</span>
+                  <span>{nClean===0&&nDirtyChain>0?'🧩 完全に解消できる玉突きの案はありません。':''}学級に授業の無い時間ができる（または重複が残る）案（{nDirty}件）は出していません。</span>
                   <button onClick={()=>setShowDirtyIdx(m=>({...m,[i]:true}))}
                     style={{fontSize:11,padding:'2px 8px',border:'1px solid #E2E8F0',borderRadius:5,cursor:'pointer',background:'white',color:'#64748B'}}>それでも見る</button>
                 </div>
@@ -11027,16 +11789,31 @@ function ConflictTrialPanel({modal,classes,teachers,dateMode,slotApi,onClose,onU
                       {clean
                         ? <div style={{color:'#15803D',fontWeight:800,marginBottom:3}}>★ 完全に解消（空き・重複なし）</div>
                         : <div style={{color:'#B45309',fontWeight:800,marginBottom:3}}>⚠ 次の副作用が出ます{v&&v.holes.length>0?`：${v.holes.join('・')}に空きができます`:''}{v&&v.teacherConflicts.length>0?`／${v.teacherConflicts.join('・')}先生が重複します`:''}{v&&v.classConflicts.length>0?`／${v.classConflicts.join('・')}が重複します`:''}</div>}
+                      {/* 【v8_7_65】「行き先の提案」と同じ形：見出し（行き先・変わるコマ数）＋駒ごとの行（番号・教科・学級・先生・元→先）。
+                          番号と色は、時間割の上の矢印（①②③…）と同じ。①は上の「移動する駒」 */}
                       {(()=>{const s$=[...(cc.steps||[])].reverse();
-                        const meLbl=`${item.entry.subject}（${(item.entry.classIds||[]).map(cn).join('・')}・${(item.entry.teacherIds||[]).map(tn).join('・')}先生）`;
+                        const n0=srcEntry?2:1;
+                        const cols=["#1D4ED8","#7C3AED","#065F46"];
+                        const row=(num,en,from,to)=>(
+                          <div key={num} onMouseEnter={()=>{setArrowFocus(num-1);slotApi&&slotApi.show&&slotApi.show(normSlot(from),en);}} onMouseLeave={()=>{setArrowFocus(null);slotApi&&slotApi.unshow&&slotApi.unshow();}}
+                            style={{display:'flex',alignItems:'center',flexWrap:'wrap',columnGap:6,rowGap:1,fontSize:12,color:'#334155',fontWeight:500}}>
+                            <span style={{background:cols[(num-1)%3],color:'white',borderRadius:'50%',width:16,height:16,fontSize:10,fontWeight:700,display:'inline-flex',alignItems:'center',justifyContent:'center',flexShrink:0}}>{num}</span>
+                            <b style={{color:'#1E293B'}}>{en.subject}</b>
+                            <span style={{color:'#64748B',fontSize:11}}>{(en.classIds||[]).map(cn).join('・')}</span>
+                            {(en.teacherIds||[]).length>0&&<span style={{color:'#64748B',fontSize:11}}>（{(en.teacherIds||[]).map(tn).join('・')}先生）</span>}
+                            <span style={{color:'#94A3B8',fontSize:11}}><SlotChip piece={en} slot={from} kind="from" fullCells={fullCells}/></span>
+                            <span style={{color:cols[(num-1)%3],fontWeight:700}}>→</span>
+                            <span style={{color:cols[(num-1)%3],fontSize:11}}><SlotChip piece={en} slot={to} kind="to" fullCells={fullCells}/></span>
+                          </div>
+                        );
                         return(<>
-                        1. <b>{meLbl}</b>を <SlotChip piece={item.entry} slot={tgtDc} kind="from" fullCells={fullCells}/> → <SlotChip piece={item.entry} slot={cc.slot} kind="to" fullCells={fullCells}/> へ移動<br/>
-                        {s$.map((st,si)=>(
-                          <React.Fragment key={si}>
-                            {si+2}. {st.entry.subject}（{(st.entry.classIds||[]).map(cn).join('・')}・{(st.entry.teacherIds||[]).map(tn).join('・')}先生）を <SlotChip piece={st.entry} slot={st.from} kind="from" fullCells={fullCells}/> → <SlotChip piece={st.entry} slot={st.to} kind="to" fullCells={fullCells}/> へどかす{si<s$.length-1?<br/>:null}
-                          </React.Fragment>
-                        ))}
-                      </>);})()}
+                          <div style={{fontSize:12,fontWeight:800,color:clean?'#065F46':'#92400E',marginBottom:4}}>案{ci+1}：{item.entry.subject}を {slotLabel(cc.slot)} へ（{n0+s$.length}コマ変更）</div>
+                          <MiniWeekRow pieces={buildArrowPieces(item,cc.slot,cc.steps)} onFocus={setArrowFocus}/>
+                          <div style={{display:'flex',flexDirection:'column',gap:3}}>
+                            {row(n0,item.entry,tgtDc,cc.slot)}
+                            {s$.map((st,si)=>row(n0+1+si,st.entry,st.from,st.to))}
+                          </div>
+                        </>);})()}
                     </button>
                     );
                   })}
@@ -11068,8 +11845,18 @@ function ConflictTrialPanel({modal,classes,teachers,dateMode,slotApi,onClose,onU
       {/* フッターボタン */}
       <div style={{borderTop:'1px solid #E2E8F0',paddingTop:12,marginTop:12,display:'flex',flexDirection:'column',gap:8}}>
         {/* 【v8_7_49】どかし先の案が1つも無い相手があるときは、この移動をやめて、動かす授業のほかの行き先を探せる */}
-        {onFindOtherDest&&conflictItems.some((it,i)=>!resolvedMap[i]&&!(it.moveCandidates||[]).length
-          &&![...(it.chainCandidates||[]),...(deepByIdx[i]||[])].some(cc=>!cc._verify||cc._verify.ok))&&(
+        {onFindOtherDest&&conflictItems.some((it,i)=>{
+          if(resolvedMap[i])return false;
+          // 【v8_7_52】学級に授業の無い時間を作らない空きスロットがあるか（パネルの表示と同じ判定）
+          const sameSlotP=(a,b)=>a&&b&&((a.date&&b.date)?a.date===b.date:a.day===b.day)&&a.period===b.period;
+          const mainC=srcEntry?.classIds||[];
+          const subMain=(it.entry.classIds||[]).every(c=>mainC.includes(c));
+          const holeS=it._holeAll?.slot||null;
+          const filled=new Set(Object.entries(resolvedMap).filter(([k])=>Number(k)!==i).flatMap(([k,r])=>{const it2=conflictItems[Number(k)];return it2&&holeS&&sameSlotP(r.slot,holeS)?(it2.entry.classIds||[]):[];}));
+          const needS=(it._holeAll?.cids||[]).some(c=>!filled.has(c)&&(it.entry.classIds||[]).includes(c));
+          const hasClean=(it.moveCandidates||[]).some(sl=>subMain&&(!needS||sameSlotP(sl,holeS)));
+          return !hasClean&&![...(it.chainCandidates||[]),...(deepByIdx[i]||[])].some(cc=>!cc._verify||cc._verify.ok);
+        })&&(
           <button onClick={onFindOtherDest}
             style={{width:'100%',padding:'10px',background:'#ECFEFF',color:'#0E7490',border:'2px solid #67E8F9',borderRadius:7,cursor:'pointer',fontSize:13,fontWeight:700,textAlign:'left'}}>
             🧭 ほかの行き先を探す
@@ -11177,7 +11964,7 @@ function ConflictTrialPanel({modal,classes,teachers,dateMode,slotApi,onClose,onU
           pointerEvents:'none',
         }}
       />
-      {arrowPieces&&(step==='select'||step==='preview')&&!minimized&&<RotatePreviewOverlay dateMode={dateMode} pieces={arrowPieces}/>}
+      {arrowPieces&&(step==='select'||step==='preview')&&!minimized&&<RotatePreviewOverlay dateMode={dateMode} pieces={arrowPieces} focus={arrowFocus} whoOf={e=>{const t=(e?.teacherIds||[]).map(x=>tn(x)).filter(Boolean).join("・");return t?t+"先生":"";}}/>}
       {/* たたみ中の再表示ボタン */}
       {minimized&&(
         <button onClick={()=>setMinimized(false)}
@@ -11307,7 +12094,7 @@ function ConflictResolveModal({modal,classes,teachers,dateMode,onClose}){
     return`${e.subject}（${cls}）${tch?tch+'先生':''}`;
   };
   const conflictColor=hasClassConflict&&hasTeacherConflict?'#7C3AED':hasClassConflict?'#DC2626':'#D97706';
-  const conflictTitle=hasClassConflict&&hasTeacherConflict?'学級・先生が重複':hasClassConflict?'学級が重複':'先生が重複';
+  const conflictTitle=hasClassConflict&&hasTeacherConflict?'学級・先生の重複':hasClassConflict?'学級の重複':'先生の重複'; /* 【v8_7_58】「学級が重複が発生します」→「学級の重複が発生します」 */
   const conflictIcon=hasClassConflict&&hasTeacherConflict?'⚠️':'学級重複'===conflictTitle?'🏫':'👤';
 
   return(
