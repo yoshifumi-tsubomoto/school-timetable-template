@@ -53,4 +53,5 @@ jobs:
             fi
             exit 0
           fi
+          if [ -n "${{ inputs.version }}" ]; then echo "v$VER の Release がありません（版を指定したときは、作り直しだけをします）"; exit 1; fi
           gh release create "v$VER" --target "$GITHUB_SHA" --title "v$VER" --notes-file notes.md
