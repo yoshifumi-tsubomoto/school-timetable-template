@@ -1,7 +1,7 @@
 # main に新しい版（src/App.jsx の APP_VERSION）が入ったら、その版の Release を自動で作る。
 # すでに同じ版の Release があるときは、何もしない。
 # 本文は .github/release-notes/v<版>.md か、CHANGELOG.md のその版の節（.github/scripts/release-notes.mjs）。
-# 「Run workflow」で「本文を作り直す」を選ぶと、今の版の Release の本文だけを作り直す。
+# 「Run workflow」で「本文を作り直す」に印を付けると、今の版（または「作り直す版」に書いた版）の Release の本文を作り直す。
 name: Release を作る
 
 on:
@@ -14,6 +14,10 @@ on:
         description: 今の版の Release がもうあるとき、本文を作り直す
         type: boolean
         default: false
+      version:
+        description: 作り直す版（例 8_7_101。空なら今の版）
+        type: string
+        default: ''
 
 permissions:
   contents: write # Release とタグを作るため
@@ -28,6 +32,7 @@ jobs:
         id: ver
         run: |
           VER=$(grep -oP 'const APP_VERSION="\K[^"]+' src/App.jsx)
+          if [ -n "${{ inputs.version }}" ]; then VER="${{ inputs.version }}"; VER="${VER#v}"; fi
           if [ -z "$VER" ]; then echo "APP_VERSION が見つかりません"; exit 1; fi
           echo "ver=$VER" >> "$GITHUB_OUTPUT"
           echo "版：v$VER"
