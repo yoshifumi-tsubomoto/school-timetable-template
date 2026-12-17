@@ -1,0 +1,41 @@
+# main に新しい版（src/App.jsx の APP_VERSION）が入ったら、その版の Release を自動で作る。
+# すでに同じ版の Release があるときは、何もしない。
+# 本文は CHANGELOG.md の、前の Release から今の版までの節。
+name: Release を作る
+
+on:
+  push:
+    branches: [main]
+    paths: [src/App.jsx]
+  workflow_dispatch: # Actions の画面の「Run workflow」からも動かせる
+
+permissions:
+  contents: write # Release とタグを作るため
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 版の番号を読む
+        id: ver
+        run: |
+          VER=$(grep -oP 'const APP_VERSION="\K[^"]+' src/App.jsx)
+          if [ -z "$VER" ]; then echo "APP_VERSION が見つかりません"; exit 1; fi
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "版：v$VER"
+
+      - name: Release を作る（まだ無いときだけ）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.ver.outputs.ver }}
+        run: |
+          if gh release view "v$VER" >/dev/null 2>&1; then
+            echo "v$VER の Release は、もうあります。何もしません。"
+            exit 0
+          fi
+          PREV=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null | sed 's/^v//' || true)
+          node .github/scripts/release-notes.mjs "$VER" "$PREV" > notes.md
+          cat notes.md
+          gh release create "v$VER" --target "$GITHUB_SHA" --title "v$VER" --notes-file notes.md
