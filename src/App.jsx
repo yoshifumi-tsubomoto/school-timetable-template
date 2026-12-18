@@ -21,7 +21,7 @@ const IS_DEMO=(()=>{
 
 // ── アプリのバージョン ───────────────────────────────────────────────────────
 // ヘッダーの学校名のとなりに表示される。新しい版を出すたびにこの値を更新する。
-const APP_VERSION="8_7_102";
+const APP_VERSION="8_7_103";
 // 【v8_7_40】プレビューのときだけ、コミット番号の先頭7文字（vite.config.js で埋め込み）。本番では空
 const BUILD_TAG=(typeof __BUILD_TAG__!=="undefined"&&__BUILD_TAG__)||"";
 
@@ -3424,7 +3424,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         const vx=px<EDGE?-SPEED:px>window.innerWidth-EDGE?SPEED:0;
         if(vy||vx){
           window.scrollBy({left:vx,top:vy,behavior:'instant'});
-          const tableWrap=document.querySelector('[style*="overflow-x"]');
+          // 【v8_7_103】横に送るのは、表を包んで実際に横に動ける要素。以前は「overflow-x の最初の要素」＝メニューバーに当たり、表が送られなかった
+          const tableWrap=[...document.querySelectorAll('[style*="overflow-x"]')].find(el=>el.querySelector('table')&&el.scrollWidth>el.clientWidth+2);
           if(tableWrap&&vx)tableWrap.scrollLeft+=vx;
         }
       },16);

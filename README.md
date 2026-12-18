@@ -78,7 +78,7 @@ GitHubやSupabaseの操作に不慣れでも心配いりません。**[導入手
 | `.github/workflows/release.yml` | 新しい版が main に入ったら、Release を自動で作る（配布元のためのもの） |
 | `LICENSE` | Apache License 2.0 |
 | `docs/正式版移行手順書.docx` | 以前の導入手順書（v8\_7\_47 のころの内容。今は `導入手順.md` を使う） |
-| `guide/README.md` | **取扱説明書**（v8\_7\_102 対応。GitHub の画面でそのまま読めます） |
+| `guide/README.md` | **取扱説明書**（v8\_7\_103 対応。GitHub の画面でそのまま読めます） |
 | `docs/取扱説明書_フル版.docx` | 以前の取扱説明書（v8\_7\_47 のころの内容。今は `guide/README.md` を使う） |
 | `docs/取扱説明書_簡易版.docx` | 日常的に時間割変更を行う先生向け（v8\_7\_47 のころの内容） |
 | `docs/体験版の注意点.docx` | お試し版（`?demo=1`）の案内 |
