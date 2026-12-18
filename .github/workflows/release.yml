@@ -1,6 +1,7 @@
 # main に新しい版（src/App.jsx の APP_VERSION）が入ったら、その版の Release を自動で作る。
 # すでに同じ版の Release があるときは、何もしない。
-# 本文は CHANGELOG.md の、前の Release から今の版までの節。
+# 本文は .github/release-notes/v<版>.md か、CHANGELOG.md のその版の節（.github/scripts/release-notes.mjs）。
+# 「Run workflow」で「本文を作り直す」に印を付けると、今の版（または「作り直す版」に書いた版）の Release の本文を作り直す。
 name: Release を作る
 
 on:
@@ -8,6 +9,15 @@ on:
     branches: [main]
     paths: [src/App.jsx]
   workflow_dispatch: # Actions の画面の「Run workflow」からも動かせる
+    inputs:
+      rewrite:
+        description: 今の版の Release がもうあるとき、本文を作り直す
+        type: boolean
+        default: false
+      version:
+        description: 作り直す版（例 8_7_101。空なら今の版）
+        type: string
+        default: ''
 
 permissions:
   contents: write # Release とタグを作るため
@@ -22,6 +32,7 @@ jobs:
         id: ver
         run: |
           VER=$(grep -oP 'const APP_VERSION="\K[^"]+' src/App.jsx)
+          if [ -n "${{ inputs.version }}" ]; then VER="${{ inputs.version }}"; VER="${VER#v}"; fi
           if [ -z "$VER" ]; then echo "APP_VERSION が見つかりません"; exit 1; fi
           echo "ver=$VER" >> "$GITHUB_OUTPUT"
           echo "版：v$VER"
@@ -31,11 +42,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VER: ${{ steps.ver.outputs.ver }}
         run: |
+          node .github/scripts/release-notes.mjs "$VER" > notes.md
+          cat notes.md
           if gh release view "v$VER" >/dev/null 2>&1; then
-            echo "v$VER の Release は、もうあります。何もしません。"
+            if [ "${{ inputs.rewrite }}" = "true" ]; then
+              gh release edit "v$VER" --notes-file notes.md
+              echo "v$VER の Release の本文を作り直しました。"
+            else
+              echo "v$VER の Release は、もうあります。何もしません。"
+            fi
             exit 0
           fi
-          PREV=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null | sed 's/^v//' || true)
-          node .github/scripts/release-notes.mjs "$VER" "$PREV" > notes.md
-          cat notes.md
+          if [ -n "${{ inputs.version }}" ]; then echo "v$VER の Release がありません（版を指定したときは、作り直しだけをします）"; exit 1; fi
           gh release create "v$VER" --target "$GITHUB_SHA" --title "v$VER" --notes-file notes.md

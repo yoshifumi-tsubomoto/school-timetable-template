@@ -21,7 +21,7 @@ const IS_DEMO=(()=>{
 
 // ── アプリのバージョン ───────────────────────────────────────────────────────
 // ヘッダーの学校名のとなりに表示される。新しい版を出すたびにこの値を更新する。
-const APP_VERSION="8_7_101";
+const APP_VERSION="8_7_102";
 // 【v8_7_40】プレビューのときだけ、コミット番号の先頭7文字（vite.config.js で埋め込み）。本番では空
 const BUILD_TAG=(typeof __BUILD_TAG__!=="undefined"&&__BUILD_TAG__)||"";
 
@@ -5603,7 +5603,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
               <span style={{fontSize:12,color:"#64748B",fontWeight:700,marginRight:3}}>学級：</span>
               {classes.map(c=><button key={c.id} onClick={()=>setSelCls(c.id)} onMouseEnter={e=>hoverSwitch(()=>setSelCls(c.id),e.currentTarget)} onMouseLeave={hoverSwitchCancel} data-tab="cls" data-tab-type="cls" data-tab-val={c.id} style={chip(selCls===c.id)}>{c.name}</button>)}
             </div>
-            <div style={{overflowX:"auto"}}>
+            <HScrollWrap rel={false}>
               <table style={{borderCollapse:"collapse"}}>
                 <thead><tr><th style={PTH}>時限</th>{cols.map((c,i)=>(
                   <th key={i} style={{...TH,padding:0,minWidth:100,
@@ -5681,7 +5681,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                   </tr>
                 ))}</tbody>
               </table>
-            </div>
+            </HScrollWrap>
           </div>
         )}
 
@@ -5691,7 +5691,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
               <span style={{fontSize:12,color:"#64748B",fontWeight:700,marginRight:3}}>授業者：</span>
               {teachers.map(t=><button key={t.id} onClick={()=>setSelTch(t.id)} onMouseEnter={e=>hoverSwitch(()=>setSelTch(t.id),e.currentTarget)} onMouseLeave={hoverSwitchCancel} data-tab="tch" data-tab-type="tch" data-tab-val={t.id} style={chip(selTch===t.id)}>{t.name}先生</button>)}
             </div>
-            <div style={{overflowX:"auto"}}>
+            <HScrollWrap rel={false}>
               <table style={{borderCollapse:"collapse"}}>
                 <thead><tr><th style={PTH}>時限</th>{cols.map((c,i)=>{
                   const colDay=dateMode?dowOf(c.date||""):activeDays[c.di];
@@ -5746,7 +5746,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                   </tr>
                 ))}</tbody>
               </table>
-            </div>
+            </HScrollWrap>
           </div>
         )}
 
@@ -5773,7 +5773,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
               Object.keys(cellDataRef.current).forEach(k=>{if(k.startsWith("dv")&&k!==keepHk&&!okPre.some(pre=>k.startsWith(pre)))delete cellDataRef.current[k];});
               const sep={width:5,minWidth:5,padding:0,background:"#1E3A5F"};
               return(
-                <div style={{overflowX:"auto",position:"relative"}}>
+                <HScrollWrap>
                   <table style={{borderCollapse:"collapse"}}>
                     <thead>
                       <tr>
@@ -5820,10 +5820,10 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                       </tr>
                     ))}</tbody>
                   </table>
-                </div>
+                </HScrollWrap>
               );
             })()}
-            {!dayWeek&&<div style={{overflowX:"auto",position:"relative"}}>
+            {!dayWeek&&<HScrollWrap>
               <table style={{borderCollapse:"collapse"}}>
                 <thead>
                   <tr>
@@ -5916,7 +5916,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                   );
                 })}</tbody>
               </table>
-            </div>}
+            </HScrollWrap>}
           </div>
         )}
 
@@ -10354,6 +10354,40 @@ function useMoveStyle(){
   useEffect(()=>{const f=e=>setV(e.detail);window.addEventListener("komanavi-movestyle",f);return()=>window.removeEventListener("komanavi-movestyle",f);},[]);
   const set=x=>{try{localStorage.setItem(MOVE_STYLE_KEY,x);}catch(_){}window.dispatchEvent(new CustomEvent("komanavi-movestyle",{detail:x}));};
   return[v,set];
+}
+// 【v8_7_102】横に長い表の、横のスクロールバー。表の本当のスクロールバーは表のいちばん下にあり、表が画面より縦に長いと見えない。
+// 表が画面の下（下の帯の上）にはみ出しているあいだだけ、画面の下に、表と連動する横のスクロールバーを出す。
+// 表示倍率（zoom）の外に描くため、body に置く（createPortal）。表のほうの div は今までどおり overflowX:auto のまま
+function HScrollWrap({children,rel=true}){
+  const boxRef=useRef(null),barRef=useRef(null),busy=useRef(false);
+  const[st,setSt]=useState(null); // {left,width,inner}
+  useEffect(()=>{
+    const box=boxRef.current;if(!box)return;
+    const upd=()=>{
+      const r=box.getBoundingClientRect(),vh=window.innerHeight-40; // 下の帯（40px）の上まで
+      const over=box.scrollWidth>box.clientWidth+2;
+      if(!over||r.bottom<=vh||r.top>vh-80||r.width<40){setSt(s=>s?null:s);return;}
+      const k=r.width/(box.clientWidth||1); // 表示倍率
+      const left=Math.max(0,r.left),width=Math.min(window.innerWidth,r.right)-left,inner=Math.round(width+(box.scrollWidth-box.clientWidth)*k); // バーの動く幅＝表の動く幅×倍率
+      setSt(s=>s&&Math.abs(s.left-left)<1&&Math.abs(s.width-width)<1&&Math.abs(s.inner-inner)<1&&s.k===k?s:{left,width,inner,k});
+    };
+    const onBox=()=>{upd();const b=barRef.current;if(!b||busy.current)return;const k=box.getBoundingClientRect().width/(box.clientWidth||1);const v=box.scrollLeft*k;if(Math.abs(b.scrollLeft-v)>1){busy.current=true;b.scrollLeft=v;requestAnimationFrame(()=>{busy.current=false;});}};
+    upd();
+    window.addEventListener("scroll",upd,true);window.addEventListener("resize",upd);box.addEventListener("scroll",onBox);
+    const ro=typeof ResizeObserver!=="undefined"?new ResizeObserver(upd):null;
+    if(ro){ro.observe(box);if(box.firstElementChild)ro.observe(box.firstElementChild);}
+    return()=>{window.removeEventListener("scroll",upd,true);window.removeEventListener("resize",upd);box.removeEventListener("scroll",onBox);if(ro)ro.disconnect();};
+  },[]);
+  useEffect(()=>{const b=barRef.current,box=boxRef.current;if(b&&box&&st)b.scrollLeft=box.scrollLeft*st.k;},[st&&st.inner,st&&st.width]);
+  const onBar=()=>{const b=barRef.current,box=boxRef.current;if(!b||!box||busy.current||!st)return;busy.current=true;box.scrollLeft=b.scrollLeft/st.k;requestAnimationFrame(()=>{busy.current=false;});};
+  return(<>
+    <div ref={boxRef} style={rel?{overflowX:"auto",position:"relative"}:{overflowX:"auto"}}>{children}</div>
+    {st&&createPortal(
+      <div ref={barRef} onScroll={onBar} data-hscroll="1" title="表を横に動かす"
+        style={{position:"fixed",left:st.left,width:st.width,bottom:40,height:16,overflowX:"scroll",overflowY:"hidden",zIndex:640,background:"rgba(241,245,249,0.95)",borderTop:"1px solid #CBD5E1"}}>
+        <div style={{width:st.inner,height:1}}/>
+      </div>,document.body)}
+  </>);
 }
 function MoveStyleToggle({v,set}){
   const b=(val,label)=>(
