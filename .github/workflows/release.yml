@@ -24,6 +24,7 @@ permissions:
 
 jobs:
   release:
+    if: github.repository == 'yoshifumi-tsubomoto/school-timetable-template' # 配布元だけで動く（コピーした学校のリポジトリでは動かない）
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

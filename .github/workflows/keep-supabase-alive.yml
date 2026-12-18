@@ -1,0 +1,36 @@
+# Supabase の無料プランは、1週間使われないと止まる（Paused）。
+# 毎朝1回、Supabase に軽く問い合わせて、長い休みのあいだも止まらないようにする。
+# 接続先は src/config.js（SUPABASE_URL・SUPABASE_KEY）から読む。各校で設定を足す必要はない。
+# config.js がまだ「〇〇」のまま（導入前）のときは、何もしない。
+# 動いたかどうかは「Actions」→「Supabase を止めない」で、毎日の記録を見て確かめられる。
+name: Supabase を止めない
+
+on:
+  schedule:
+    - cron: "0 20 * * *" # 毎日 UTC 20:00 ＝ 日本時間 朝5:00
+  workflow_dispatch: # 「Run workflow」で、すぐに試せる
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Supabase に問い合わせる（読むだけ）
+        run: |
+          URL=$(grep -oP 'SUPABASE_URL\s*=\s*"\K[^"]+' src/config.js || true)
+          KEY=$(grep -oP 'SUPABASE_KEY\s*=\s*"\K[^"]+' src/config.js || true)
+          if [ -z "$URL" ] || [ -z "$KEY" ] || echo "$URL$KEY" | grep -q '〇〇\|eyJ\.\.\.'; then
+            echo "src/config.js がまだ導入前のままです。何もしません。"
+            exit 0
+          fi
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' "$URL/rest/v1/timetable_published?select=id&limit=1" \
+            -H "apikey: $KEY" -H "Authorization: Bearer $KEY")
+          echo "Supabase の返事：$CODE"
+          if [ "$CODE" != "200" ]; then
+            echo "Supabase に届きませんでした。止まっていたら、Supabase の画面で Restore project を押してください。"
+            exit 1
+          fi
