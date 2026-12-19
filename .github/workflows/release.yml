@@ -14,6 +14,10 @@ on:
         description: 今の版の Release がもうあるとき、本文を作り直す
         type: boolean
         default: false
+      attach:
+        description: スプレッドシート版のファイル（app.html・Code.gs）を作り直して、Release に付け直す
+        type: boolean
+        default: false
       version:
         description: 作り直す版（例 8_7_101。空なら今の版）
         type: string
@@ -39,6 +43,7 @@ jobs:
           echo "版：v$VER"
 
       - name: Release を作る（まだ無いときだけ）
+        id: rel
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VER: ${{ steps.ver.outputs.ver }}
@@ -50,9 +55,26 @@ jobs:
               gh release edit "v$VER" --notes-file notes.md
               echo "v$VER の Release の本文を作り直しました。"
             else
-              echo "v$VER の Release は、もうあります。何もしません。"
+              echo "v$VER の Release は、もうあります。"
             fi
             exit 0
           fi
           if [ -n "${{ inputs.version }}" ]; then echo "v$VER の Release がありません（版を指定したときは、作り直しだけをします）"; exit 1; fi
           gh release create "v$VER" --target "$GITHUB_SHA" --title "v$VER" --notes-file notes.md
+          echo "created=true" >> "$GITHUB_OUTPUT"
+
+      # 【v8_8_4】スプレッドシート版のファイルを作って、Release に付ける（新しく作ったとき・「付け直す」に印を付けて動かしたとき）
+      #   ホームページからは https://github.com/<この リポジトリ>/releases/latest/download/app.html などでダウンロードできる
+      - uses: actions/setup-node@v4
+        if: steps.rel.outputs.created == 'true' || inputs.attach
+        with:
+          node-version: 20
+      - name: スプレッドシート版のファイルを Release に付ける
+        if: steps.rel.outputs.created == 'true' || inputs.attach
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.ver.outputs.ver }}
+        run: |
+          npm install --no-audit --no-fund
+          node gas/build.mjs
+          gh release upload "v$VER" gas/app.html gas/Code.gs gas/README.md --clobber

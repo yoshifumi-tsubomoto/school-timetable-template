@@ -20,6 +20,8 @@ GitHub・Vercel・Supabaseの設定は一切不要です。下記のURLをクリ
 
 ## 気に入ったら：自校用に保存するには
 
+> **導入がはるかに簡単な「スプレッドシート版（試験版）」もあります。** 学校の Google アカウントだけで、ファイルを3つ置けば約20分で使い始められます（下の Supabase 版は、4つのサービスを設定して1〜2時間）。4〜5人で同時に編集できます。置き方は [gas/README.md](gas/README.md)、ファイルは右の「Releases」→ いちばん新しい版の「Assets」（`app.html`・`Code.gs`）にあります。
+
 体験版はブラウザ上で動くだけで、何も保存されません。自校専用のシステムとして本当に使うには、 自校用のSupabase・Vercel・GitHubを用意する「初期設定」が必要です（下記「導入の流れ」参照）。
 
 ### 設定が難しい場合は、生成AIに手伝ってもらうのがおすすめです
@@ -74,11 +76,12 @@ GitHubやSupabaseの操作に不慣れでも心配いりません。**[導入手
 | `src/nameVault.js` | 先生の氏名に鍵をかける部品（v8\_7\_88〜） |
 | `導入手順.md` | **導入の手順書（生成AIに貼って使う）** |
 | `supabase/setup.sql` | データベースを用意する SQL（最初の1回だけ実行） |
+| `gas/` | **スプレッドシート版（試験版）**：Google スプレッドシートにデータを置く版。Supabase・Vercel がいらない。置き方は `gas/README.md`。`app.html` は Releases の Assets にもある |
 | `.github/workflows/keep-supabase-alive.yml` | 毎朝5時に Supabase に問い合わせて、無料プランが止まらないようにする（設定不要） |
 | `.github/workflows/release.yml` | 新しい版が main に入ったら、Release を自動で作る（配布元のためのもの） |
 | `LICENSE` | Apache License 2.0 |
 | `docs/正式版移行手順書.docx` | 以前の導入手順書（v8\_7\_47 のころの内容。今は `導入手順.md` を使う） |
-| `guide/README.md` | **取扱説明書**（v8\_7\_102 対応。GitHub の画面でそのまま読めます） |
+| `guide/README.md` | **取扱説明書**（v8\_8\_4 対応。GitHub の画面でそのまま読めます） |
 | `docs/取扱説明書_フル版.docx` | 以前の取扱説明書（v8\_7\_47 のころの内容。今は `guide/README.md` を使う） |
 | `docs/取扱説明書_簡易版.docx` | 日常的に時間割変更を行う先生向け（v8\_7\_47 のころの内容） |
 | `docs/体験版の注意点.docx` | お試し版（`?demo=1`）の案内 |
