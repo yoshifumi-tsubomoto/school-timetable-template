@@ -10,6 +10,7 @@ import { SUPABASE_URL, SUPABASE_KEY, SCHOOL_NAME } from "./config.js";
 import * as SCHOOL_CONFIG from "./config.js";
 // 【v8_7_88】先生の氏名と管理者のアドレスに鍵をかけて保存する（学校の外の Supabase に置かない）
 import { isNameKey, loadNameKey, saveNameKey, nameKeyFromHash, newNameKey, sealData, unsealData, withNameKey } from "./nameVault.js";
+import { makeSheetsStore, applyRemote, KEY_OF } from "./storeSheets.js"; // 【v8_8_1】スプレッドシート版の保存の係
 import QRCode from "qrcode"; // 【v8_7_88】QR コードはブラウザの中で作る（鍵の入った URL を外のサービスに送らない）
 
 // ── 体験モード判定 ────────────────────────────────────────────────────────────
@@ -18,10 +19,13 @@ import QRCode from "qrcode"; // 【v8_7_88】QR コードはブラウザの中�
 const IS_DEMO=(()=>{
   try{return new URLSearchParams(window.location.search).get("demo")==="1";}catch(_){return false;}
 })();
+// 【v8_8_1】どちらの版として作るか。`VITE_STORE=sheets` で作ると、スプレッドシート版（Apps Script の中で動く）になる。
+//   作るときに決まる値なので、使わないほうの係は、できあがったファイルに入らない。
+const STORE_KIND=(import.meta.env&&import.meta.env.VITE_STORE)==="sheets"?"sheets":"supabase";
 
 // ── アプリのバージョン ───────────────────────────────────────────────────────
 // ヘッダーの学校名のとなりに表示される。新しい版を出すたびにこの値を更新する。
-const APP_VERSION="8_7_103";
+const APP_VERSION="8_8_4";
 // 【v8_7_40】プレビューのときだけ、コミット番号の先頭7文字（vite.config.js で埋め込み）。本番では空
 const BUILD_TAG=(typeof __BUILD_TAG__!=="undefined"&&__BUILD_TAG__)||"";
 
@@ -131,7 +135,7 @@ const sbRemoveAdmin = async (email) =>
 // （鍵なしで保存すると、先生の氏名が ID に置きかわったまま上書きされてしまうため）
 const NAME_VAULT={key:null,locked:false};
 const sealForSave=async(data)=>{
-  if(IS_DEMO)return data;
+  if(IS_DEMO||!STORE.sealsNames)return data; // 【v8_8_1】スプレッドシート版は氏名に鍵をかけない
   if(NAME_VAULT.locked||!isNameKey(NAME_VAULT.key))throw new Error('氏名の鍵がないため、保存を止めています');
   return sealData(data,NAME_VAULT.key);
 };
@@ -200,30 +204,91 @@ const sbListTokens=async()=>{
 const sbDeleteToken=async(token)=>
   sbFetch(`/rest/v1/timetable_tokens?token=eq.${token}`,{method:'DELETE'});
 
-// ── 公開データ管理 ────────────────────────────────────────────────────────────
-const sbPublish=async(data)=>{
-  data=await sealForSave(data); // 【v8_7_88】
-  return sbFetch('/rest/v1/timetable_published?id=eq.main',{
-    method:'PATCH',
-    headers:{'Prefer':'return=minimal'},
-    body:JSON.stringify({data,published_at:new Date().toISOString()}),
-  }).then(async res=>{
-    // PATCH で 0 rows の場合は INSERT
-    if(res.status===404||res.status===200&&(await res.clone().text())===''){
-      return sbFetch('/rest/v1/timetable_published',{
+// ── 保存の係（STORE）【v8_8_0】────────────────────────────────────────────
+// 画面（App）は、データベースを直接呼ばず、この STORE だけを呼ぶ。
+// 今は Supabase の係だけ。スプレッドシート版（Apps Script）の係も、同じ約束で作り、作るときに取り替える（docs/スプレッドシート版_設計.md 12-1）。
+// 約束：
+//   loadData()                 → {raw, version}       管理者が編集するデータ（raw は鍵のかかったまま）。version は同時保存の確認に使う
+//   loadPublished(token)       → {raw, publishedAt}   閲覧用（公開したデータ）
+//   saveData(sealed, version)  → {ok:true, version} | {ok:false, reason:'conflict'|'auth'|null}
+//   publish(sealed)            → 公開する
+//   バックアップ：saveBackup(data,label)・listBackups()・restoreBackup(id)・deleteBackup(id)・renameBackup(id,label)
+//   閲覧URL：saveToken(token,type,classId)・getToken(token)・listTokens()・deleteToken(token)
+//   管理者：listAdmins()・addAdmin(email)・removeAdmin(email)
+//   sealsNames：保存の前に氏名に鍵をかけるか（Supabase：する。スプレッドシート版：しない予定）
+const STORE_SUPABASE={
+  kind:'supabase',
+  sealsNames:true,
+  loadData:async()=>{
+    const res=await sbFetch('/rest/v1/timetable_data?id=eq.main');
+    const rows=await res.json();
+    return{raw:(Array.isArray(rows)&&rows[0]?.data)||{},version:(Array.isArray(rows)&&rows[0]?.updated_at)||null};
+  },
+  loadPublished:async(token)=>{
+    // 【v8_7_35】閲覧（公開データ）はトークン検証付きRPC経由で取得する
+    const res=await sbFetch('/rest/v1/rpc/published_by_token',{
+      method:'POST',
+      body:JSON.stringify({p_token:token}),
+    });
+    let rows=await res.json();
+    if(!Array.isArray(rows))rows=[];
+    return{raw:rows[0]?.data||{},publishedAt:rows[0]?.published_at||null};
+  },
+  saveData:async(sealed,version)=>{
+    // 【v8_7_48】自分が読み込んだ／最後に保存した版と一致するときだけ更新する
+    const guard=version?`&updated_at=eq.${encodeURIComponent(version)}`:'';
+    const res=await sbFetch(`/rest/v1/timetable_data?id=eq.main${guard}`,{
+      method:'PATCH',
+      headers:{'Prefer':'return=representation'},
+      body:JSON.stringify({data:sealed,updated_at:new Date().toISOString()}),
+    });
+    const rows=await res.json().catch(()=>null);
+    if(Array.isArray(rows)&&rows[0]?.updated_at)return{ok:true,version:rows[0].updated_at}; // 保存できた：サーバーが返した値で版を更新
+    if(guard&&res.ok&&Array.isArray(rows)&&rows.length===0){
+      // 0件更新：サーバーの版を読み直して、①ほかの人が先に保存した ②ログイン切れなどで保存できない を見分ける
+      let now=null;
+      try{const r2=await sbFetch('/rest/v1/timetable_data?id=eq.main&select=updated_at');const j=await r2.json();now=Array.isArray(j)&&j[0]?.updated_at||null;}catch(_){}
+      return{ok:false,reason:(now&&now!==version)?'conflict':'auth'};
+    }
+    return{ok:false,reason:null};
+  },
+  publish:async(sealed)=>{
+    // upsert: まずPATCH、行がなければPOST
+    const patchRes=await sbFetch('/rest/v1/timetable_published?id=eq.main',{
+      method:'PATCH',
+      headers:{'Prefer':'return=minimal','Content-Type':'application/json'},
+      body:JSON.stringify({data:sealed,published_at:new Date().toISOString()}),
+    });
+    // Supabase PATCHは行がない場合204を返すが0件更新。Content-Rangeヘッダーで件数確認
+    const range=patchRes.headers.get('Content-Range')||'';
+    if(range==='*/*'||range.startsWith('0/')){
+      // 行が存在しないのでINSERT
+      await sbFetch('/rest/v1/timetable_published',{
         method:'POST',
-        headers:{'Prefer':'return=minimal'},
-        body:JSON.stringify({id:'main',data,published_at:new Date().toISOString()}),
+        headers:{'Prefer':'return=minimal','Content-Type':'application/json'},
+        body:JSON.stringify({id:'main',data:sealed,published_at:new Date().toISOString()}),
       });
     }
-  });
+  },
+  saveBackup:sbSaveBackup,
+  listBackups:sbListBackups,
+  restoreBackup:sbRestoreBackup,
+  deleteBackup:sbDeleteBackup,
+  renameBackup:(id,label)=>sbFetch(`/rest/v1/timetable_backups?id=eq.${id}`,{
+    method:'PATCH',
+    headers:{'Prefer':'return=minimal'},
+    body:JSON.stringify({label}),
+  }),
+  saveToken:sbSaveToken,
+  getToken:sbGetToken,
+  listTokens:sbListTokens,
+  deleteToken:sbDeleteToken,
+  listAdmins:sbListAdmins,
+  addAdmin:sbAddAdmin,
+  removeAdmin:sbRemoveAdmin,
 };
-
-const sbGetPublished=async()=>{
-  const res=await sbFetch('/rest/v1/timetable_published?id=eq.main');
-  const rows=await res.json();
-  return rows[0]?.data||null;
-};
+// 【v8_8_1】作るときに決めた版の係を使う。スプレッドシート版は、Apps Script が渡す起動の情報（BOOT）も持つ
+const STORE=STORE_KIND==="sheets"?makeSheetsStore(undefined,(typeof window!=="undefined"&&window.__KOMANAVI_BOOT__)||{}):STORE_SUPABASE;
 
 const genToken=()=>{
   // 【v8_7_35】暗号学的乱数で24文字（約120bit）。紛らわしい文字 l,o,0,1 は除外。
@@ -305,12 +370,38 @@ function LoginScreen({onLogin}){
   );
 }
 
+// 【v8_8_1】スプレッドシート版の入り口。Apps Script（gas/Code.gs の doGet）が、起動の情報（BOOT）を渡す：
+//   {t, cls, mode：閲覧用 URL のときの値, email：開いた人, canEdit：スプレッドシートの編集者か, url：この Web アプリの URL}
+//   閲覧用 URL（?t=）なら閲覧の画面、編集者なら編集の画面、どちらでもなければ「権限がありません」
+function SheetsGate(){
+  const boot=STORE.boot||{};
+  const[tokenInfo,setTokenInfo]=React.useState(undefined); // undefined：調べ中、null：無効
+  React.useEffect(()=>{
+    if(!boot.t)return;
+    STORE.getToken(boot.t).then(info=>setTokenInfo(info?{type:info.type,classId:info.class_id}:null)).catch(()=>setTokenInfo(null));
+  },[]);
+  const center=(children)=>(
+    <div style={{minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",fontFamily:"sans-serif",color:"#64748B",flexDirection:"column",gap:12,padding:16,textAlign:"center"}}>{children}</div>
+  );
+  if(boot.t){
+    if(tokenInfo===undefined)return center("読み込み中...");
+    if(!tokenInfo)return center(<><div style={{fontSize:48}}>🔒</div><div style={{fontWeight:700,fontSize:18,color:"#1E293B"}}>URLが無効です</div><div style={{fontSize:13,color:"#94A3B8"}}>正しいURLをご確認ください</div></>);
+    return <App user={null} onLogout={null} classParam={tokenInfo.classId} modeParam={tokenInfo.type} isAdmin={false} tokenType={tokenInfo.type} usePublished={true}/>;
+  }
+  if(!boot.canEdit)return center(<><div style={{fontSize:48}}>🔒</div><div style={{fontWeight:700,fontSize:18,color:"#1E293B"}}>編集の権限がありません</div>
+    <div style={{fontSize:13,color:"#475569",lineHeight:1.7}}>{boot.email?<>{boot.email} は、このスプレッドシートの編集者に入っていません。<br/></>:null}
+      時間割を見るだけなら、配られた閲覧用の URL を開いてください。<br/>編集するには、管理者にスプレッドシートの編集者へ追加してもらってください。</div></>);
+  return <App user={{email:boot.email,name:boot.email}} onLogout={null} classParam={boot.cls||null} modeParam={boot.mode||null} isAdmin={true}/>;
+}
+
 export function AuthWrapper(){
   // 体験モード: ログイン不要でデモユーザーとして直接起動
   if(IS_DEMO){
     return <App user={{email:"demo@example.com",name:"体験ユーザー"}} onLogout={null}
       classParam={null} modeParam={null} isAdmin={true} isDemo={true}/>;
   }
+  // 【v8_8_1】スプレッドシート版：ログインは Google（Apps Script）がすませている。編集者かどうかも Apps Script が調べて渡す
+  if(STORE_KIND==="sheets")return <SheetsGate/>;
   const saved=sessionStorage.getItem("gUser");
   const[user,setUser]=React.useState(saved?JSON.parse(saved):null);
   const[authReady,setAuthReady]=React.useState(false);
@@ -368,7 +459,7 @@ export function AuthWrapper(){
   // トークンチェック
   React.useEffect(()=>{
     if(!tokenParam){setTokenChecked(true);return;}
-    sbGetToken(tokenParam).then(info=>{
+    STORE.getToken(tokenParam).then(info=>{
       if(info)setTokenInfo({type:info.type,classId:info.class_id});
       setTokenChecked(true);
     }).catch(()=>setTokenChecked(true));
@@ -1119,6 +1210,10 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   // 【v8_7_48】楽観ロック（同時編集ガード）：サーバー上の updated_at（サーバーが返した文字列をそのまま保持）
   //   保存のたびに「自分が読み込んだ／最後に保存した版」と一致するときだけ更新する。0件更新＝ほかの人が先に保存した。
   const lastSavedAtRef=useRef(null);
+  const[sheetConflicts,setSheetConflicts]=useState(null); // 【v8_8_2】スプレッドシート版：ほかの人と同じところを変えたときの一覧（選んでもらうまで保存を待つ）
+  const[resaveTick,setResaveTick]=useState(0); // 【v8_8_2】競合を決めたあと、もう一度保存するための合図
+  const pullSeqRef=useRef(0); // 【v8_8_2】ほかの人の変更を、どの通し番号まで受け取ったか
+  const pullNowRef=useRef(null); // 【v8_8_2】ほかの人の変更を、今すぐ受け取る関数（下の useEffect で入れる）
   const[saveConflict,setSaveConflict]=useState(false); // 保存を止めているか（"conflict"＝ほかの人が先に保存／"auth"＝ログイン切れなどで保存できない）
   const saveChainRef=useRef(Promise.resolve());        // 保存を1つずつ順に行う（前の保存が終わる前に次を送ると、古い版で比べて競合と誤判定するため）
 
@@ -1151,22 +1246,19 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       try{
         // 【v8_7_35】閲覧（公開データ）はトークン検証付きRPC経由で取得する。
         // usePublished=true はトークンアクセス時のみ渡される（外側でトークン検証済み）。
-        let rows;
+        // 【v8_8_0】読み込みは保存の係（STORE）にまかせる
+        let raw,pubAt=null;
         if(usePublished){
-          const t=(()=>{try{return new URLSearchParams(window.location.search).get("t");}catch(_){return null;}})();
-          const res=await sbFetch('/rest/v1/rpc/published_by_token',{
-            method:'POST',
-            body:JSON.stringify({p_token:t}),
-          });
-          rows=await res.json();
-          if(!Array.isArray(rows))rows=[];
+          const t=STORE.boot?.t||(()=>{try{return new URLSearchParams(window.location.search).get("t");}catch(_){return null;}})(); // 【v8_8_1】スプレッドシート版は BOOT から
+          const r=await STORE.loadPublished(t);
+          raw=r.raw;pubAt=r.publishedAt;
         }else{
-          const res=await sbFetch('/rest/v1/timetable_data?id=eq.main');
-          rows=await res.json();
-          if(Array.isArray(rows)&&rows[0]?.updated_at)lastSavedAtRef.current=rows[0].updated_at; // 【v8_7_48】読み込んだ時点の版
+          const r=await STORE.loadData();
+          raw=r.raw;
+          if(r.version)lastSavedAtRef.current=r.version; // 【v8_7_48】読み込んだ時点の版
+          if(STORE.kind==='sheets')pullSeqRef.current=r.version||0; // 【v8_8_2】
         }
         // 【v8_7_88】氏名の鍵：閲覧 URL は # のうしろの鍵、管理者はこのブラウザに覚えた鍵で、氏名にもどす
-        const raw=rows[0]?.data||{};
         let key;
         if(usePublished){
           // 【v8_7_97】閲覧 URL の #k=（氏名の鍵）は、読んだら、このブラウザに覚えて、アドレス欄から消す
@@ -1185,19 +1277,19 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           if(hk){saveNameKey(hk);try{window.history.replaceState(null,'',window.location.pathname+window.location.search);}catch(_){}}
           key=loadNameKey();
         }
-        const{data:d,state:nameState}=await unsealData(raw,key);
+        const{data:d,state:nameState}=STORE.sealsNames?await unsealData(raw,key):{data:raw,state:'plain'}; // 【v8_8_1】スプレッドシート版は鍵なし
         if(!usePublished){
           nameRawRef.current=raw;
           if(nameState==='ok'){NAME_VAULT.key=key;}
           else if(nameState==='plain'){
             // 鍵のかかっていない古いデータ：管理者なら鍵を作る（次の保存から氏名に鍵がかかる）
-            if(!key&&isAdmin){key=newNameKey();saveNameKey(key);setNameKeyNew(true);}
+            if(!key&&isAdmin&&STORE.sealsNames){key=newNameKey();saveNameKey(key);setNameKeyNew(true);}
             NAME_VAULT.key=key;
           }else{NAME_VAULT.locked=true;setNameLock(nameState);if(isAdmin)setNameKeyOpen(true);}
         }else if(nameState==='nokey'||nameState==='badkey'){
           setNameLock(nameState);
         }
-        if(usePublished&&rows[0]?.published_at) setPublishedAt(rows[0].published_at);
+        if(usePublished&&pubAt) setPublishedAt(pubAt);
         if(d.base?.length)      setBase(d.base);
         if(d.changes?.length)   setChanges(d.changes);
         if(d.teachers?.length)  setTeachers(d.teachers);
@@ -1223,40 +1315,33 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   useEffect(()=>{
     if(!dbLoaded)return;
     if(saveConflict)return; // 【v8_7_48】競合を見つけたあとは、再読み込みするまで保存しない
+    if(sheetConflicts)return; // 【v8_8_2】競合を選んでもらうまで、保存を待つ
     if(nameLock)return; // 【v8_7_88】氏名の鍵がないあいだは保存しない（氏名が ID のまま上書きされるのを防ぐ）
     setSaving(true);
     const t=setTimeout(()=>{
       // 【v8_7_48】前の保存が終わってから送る（版の比べ間違いを防ぐ）
       saveChainRef.current=saveChainRef.current.then(async()=>{
         try{
-          // 自分が読み込んだ／最後に保存した版と一致するときだけ更新する
-          const guard=lastSavedAtRef.current?`&updated_at=eq.${encodeURIComponent(lastSavedAtRef.current)}`:'';
-          const res=await sbFetch(`/rest/v1/timetable_data?id=eq.main${guard}`,{
-            method:'PATCH',
-            headers:{'Prefer':'return=representation'},
-            body:JSON.stringify({data:await sealForSave(saveRef.current),updated_at:new Date().toISOString()}),
-          });
-          const rows=await res.json().catch(()=>null);
-          if(Array.isArray(rows)&&rows[0]?.updated_at){
-            lastSavedAtRef.current=rows[0].updated_at; // 保存できた：サーバーが返した値で版を更新
-          }else if(guard&&res.ok&&Array.isArray(rows)&&rows.length===0){
-            // 0件更新：サーバーの版を読み直して、①ほかの人が先に保存した ②ログイン切れなどで保存できない を見分ける
-            let now=null;
-            try{const r2=await sbFetch('/rest/v1/timetable_data?id=eq.main&select=updated_at');const j=await r2.json();now=Array.isArray(j)&&j[0]?.updated_at||null;}catch(_){}
-            if(now&&now!==lastSavedAtRef.current){
-              setSaveConflict("conflict");
-              alert('⚠ ほかの人（または別のタブ・別のパソコン）が先に保存したため、この画面からの保存を止めました。\nページを再読み込みして最新の内容を確認してから、作業をやり直してください。\n（この画面で加えた直近の変更は保存されていません）');
-            }else{
-              setSaveConflict("auth");
-              alert('⚠ 保存できませんでした（ログインの期限切れなどの可能性があります）。この画面からの保存を止めました。\nページを再読み込みして、ログインし直してから、作業をやり直してください。\n（この画面で加えた直近の変更は保存されていません）');
-            }
+          // 【v8_8_0】保存は保存の係（STORE）にまかせる。自分が読み込んだ／最後に保存した版と一致するときだけ更新する
+          const r=await STORE.saveData(await sealForSave(saveRef.current),lastSavedAtRef.current);
+          if(r.ok){
+            lastSavedAtRef.current=r.version; // 保存できた：サーバーが返した値で版を更新
+            if(STORE.kind==='sheets')setTimeout(()=>pullNowRef.current&&pullNowRef.current(),300); // 【v8_8_2】保存のあと、ほかの人の変更も受け取る
+          }else if(r.reason==='conflict'&&r.conflicts){
+            setSheetConflicts(r.conflicts); // 【v8_8_2】スプレッドシート版：止めずに、どちらの内容にするかを選んでもらう
+          }else if(r.reason==='conflict'){
+            setSaveConflict("conflict");
+            alert('⚠ ほかの人（または別のタブ・別のパソコン）が先に保存したため、この画面からの保存を止めました。\nページを再読み込みして最新の内容を確認してから、作業をやり直してください。\n（この画面で加えた直近の変更は保存されていません）');
+          }else if(r.reason==='auth'){
+            setSaveConflict("auth");
+            alert('⚠ 保存できませんでした（ログインの期限切れなどの可能性があります）。この画面からの保存を止めました。\nページを再読み込みして、ログインし直してから、作業をやり直してください。\n（この画面で加えた直近の変更は保存されていません）');
           }
         }catch(e){console.error('Supabase save error',e);}
         setSaving(false);
       });
     },1000);
     return()=>clearTimeout(t);
-  },[base,changes,teachers,schoolName,adminEmails,classes,subjects,weeklyPlan,schoolSlots,dayPatterns,periodDefs,activePeriodId,savedPeriodBases,meetings,teacherDateOverrides,abWeekBase,dbLoaded,saveConflict,nameLock]);
+  },[base,changes,teachers,schoolName,adminEmails,classes,subjects,weeklyPlan,schoolSlots,dayPatterns,periodDefs,activePeriodId,savedPeriodBases,meetings,teacherDateOverrides,abWeekBase,dbLoaded,saveConflict,nameLock,sheetConflicts,resaveTick]);
 
   // ── 定期自動バックアップ（15分ごと・変更があった時のみ）──────────────────
   const lastBackupDataRef=useRef(null);
@@ -1269,7 +1354,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         if(current===lastBackupDataRef.current)return; // 変更なしはスキップ
         const now=new Date();
         const label=`自動バックアップ ${now.getHours()}:${String(now.getMinutes()).padStart(2,'0')}`;
-        await sbSaveBackup(saveRef.current,label);
+        await STORE.saveBackup(saveRef.current,label);
         lastBackupDataRef.current=current; // バックアップ後に記録を更新
       }catch(e){console.error('auto backup error',e);}
     },INTERVAL);
@@ -1306,6 +1391,64 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     prevDayPatternsRef.current=dayPatterns;
     prevBenchRef.current=bench;
   },[base,changes,dayPatterns,bench]);
+  // ── 【v8_8_2】スプレッドシート版：ほかの人の変更を受け取る・競合を決める ──────────────
+  // 受け取ったデータを画面に入れる（来たものだけ）。基本時間割・日課変更・日課パターンが変わるときは、取消の履歴に入れない
+  //   （ほかの人の変更を ↩ で消してしまわないように）
+  const applyPartial=(d)=>{
+    const SET={base:setBase,changes:setChanges,teachers:setTeachers,schoolName:setSchoolName,classes:setClasses,subjects:setSubjects,
+      weeklyPlan:setWeeklyPlan,schoolSlots:setSchoolSlots,abWeekBase:setAbWeekBase,adminEmails:setAdminEmails,dayPatterns:setDayPatterns,
+      periodDefs:setPeriodDefs,activePeriodId:setActivePeriodId,savedPeriodBases:setSavedPeriodBases,savedPeriodTeacherAsgns:setSavedPeriodTeacherAsgns,
+      meetings:setMeetings,teacherDateOverrides:setTeacherDateOverrides};
+    if(['base','changes','dayPatterns'].some(k=>k in d))skipHistoryRef.current=true;
+    for(const[k,v]of Object.entries(d)){if(SET[k]&&v!==undefined)SET[k](v);}
+  };
+  // 取り込まないとき：ドラッグ中・パネルや小窓を開いている間（計算の途中でデータが変わらないように）
+  const pullBusyRef=useRef(false);
+  pullBusyRef.current=!!(modal||blockPicker||conflictResolveModal||chainModal||destPanel||fillHoleModal||linkAdjustModal||integrityModal||sheetConflicts);
+  useEffect(()=>{
+    if(STORE.kind!=='sheets'||!dbLoaded||usePublished||!isAdmin)return;
+    let running=false;
+    const pullNow=async()=>{
+      if(running||pullBusyRef.current||dragRef.current)return;
+      if(STORE.hasPending(saveRef.current))return; // 送っていない変更があるあいだは、保存が先
+      running=true;
+      try{
+        const r=await STORE.pull(pullSeqRef.current);
+        pullSeqRef.current=r.version;
+        const others=r.rows.filter(x=>!STORE.isMine(x.rev)); // 【v8_8_3】このタブで書いたもの以外（同じ先生の別のタブ・別のパソコンも知らせる）
+        if(Object.keys(r.data).length&&!pullBusyRef.current&&!dragRef.current)applyPartial(r.data);
+        if(others.length){
+          const me=String(user?.email||'').toLowerCase();
+          const who=[...new Set(others.map(x=>String(x.user||'').toLowerCase()===me?`${x.user}（別のタブ・別のパソコン）`:(x.user||'ほかの人')))].join('・');
+          showMoveNotice(`🔄 ${who} の変更を取り込みました（${others.length}件）`,others.slice(0,5).map(x=>sheetRowLabel(x,saveRef.current.classes,saveRef.current.teachers)),{noWhy:true});
+        }
+      }catch(e){console.error('pull error',e);}
+      running=false;
+    };
+    pullNowRef.current=pullNow;
+    // 【v8_8_4】基本時間割を作っているあいだは5秒ごと（学期始めに4〜5人で分けて作るため。現場からの要望）、日課変更のときは30秒ごと。見ていないタブでは止める
+    let last=0;
+    const timer=setInterval(()=>{
+      if(document.hidden)return;
+      const every=dateModeRef.current?30000:5000; // dateModeRef は下のほうで宣言（描くたびに dateMode を入れている）
+      if(Date.now()-last<every-500)return;
+      last=Date.now();pullNow();
+    },1000);
+    return()=>{clearInterval(timer);pullNowRef.current=null;};
+  },[dbLoaded]);
+  // 競合を決める。choices：{"シート|id": "theirs"|"mine"}
+  const resolveSheetConflicts=(choices)=>{
+    const list=sheetConflicts||[];
+    const key=c=>c.coll+'|'+c.id;
+    const theirs=list.filter(c=>choices[key(c)]!=='mine'),mine=list.filter(c=>choices[key(c)]==='mine');
+    STORE.takeTheirs(theirs);STORE.keepMine(mine);
+    if(theirs.length){
+      const d=applyRemote(saveRef.current,theirs.map(c=>({...c,del:c.del||c.rev===0})));
+      const keys=new Set(theirs.map(c=>c.coll==='設定'?c.id:KEY_OF[c.coll]).filter(Boolean));
+      applyPartial(Object.fromEntries([...keys].map(k=>[k,d[k]])));
+    }
+    setSheetConflicts(null);setResaveTick(t=>t+1);
+  };
   const saveHistory=()=>{}; // useEffect自動保存に統一（後方互換のため残す）
   const setBaseH=fn=>setBase(fn);
   const setChangesH=fn=>setChanges(fn);
@@ -1315,23 +1458,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     setPublishing(true);
     try{
       const sealed=await sealForSave(saveRef.current); // 【v8_7_88】氏名に鍵をかけてから公開する
-      // upsert: まずPATCH、行がなければPOST
-      const patchRes=await sbFetch('/rest/v1/timetable_published?id=eq.main',{
-        method:'PATCH',
-        headers:{'Prefer':'return=minimal','Content-Type':'application/json'},
-        body:JSON.stringify({data:sealed,published_at:new Date().toISOString()}),
-      });
-      // Supabase PATCHは行がない場合204を返すが0件更新
-      // Content-Rangeヘッダーで件数確認
-      const range=patchRes.headers.get('Content-Range')||'';
-      if(range==='*/*'||range.startsWith('0/')){
-        // 行が存在しないのでINSERT
-        await sbFetch('/rest/v1/timetable_published',{
-          method:'POST',
-          headers:{'Prefer':'return=minimal','Content-Type':'application/json'},
-          body:JSON.stringify({id:'main',data:sealed,published_at:new Date().toISOString()}),
-        });
-      }
+      await STORE.publish(sealed); // 【v8_8_0】保存の係にまかせる
       setHasUnpublished(false);
       setPublishedAt(new Date().toISOString());
       alert('✅ 確定・公開しました。生徒・教員ビューに反映されました。');
@@ -2313,7 +2440,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   // 土台に一度の setChanges で構築する。逐次移動と違い _removed マーカーの消し合いが
   // 起きないため、同一学級・先生の回転（例: 国語↔社会↔自立）でも土台が復活しない。
   applyPlanAtomicRef.current=(plan)=>{
-    try{sbSaveBackup(saveRef.current,'玉突き移動前の自動バックアップ').catch(e=>console.error('chain backup failed',e));}catch(_){}
+    try{STORE.saveBackup(saveRef.current,'玉突き移動前の自動バックアップ').catch(e=>console.error('chain backup failed',e));}catch(_){}
     const snap=trialSnapRef.current;
     const snapChanges=(snap?snap.changes:currentRef.current.changes)||[];
     const ts=Date.now();
@@ -2356,7 +2483,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     const tgtIsBench=tgtDc.benchIdx!=null;
     // ドラッグ移動前にSupabaseバックアップ（ベンチ操作・未配置は除く）
     if(!srcIsBench&&!srcIsUnplaced&&!tgtIsBench){
-      sbSaveBackup(saveRef.current,'移動前の自動バックアップ').catch(e=>console.error('move backup failed',e));
+      STORE.saveBackup(saveRef.current,'移動前の自動バックアップ').catch(e=>console.error('move backup failed',e));
     }
 
     if(srcIsUnplaced&&!tgtIsBench){
@@ -3152,7 +3279,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   const executeChainSwap=(srcEntry,srcDc,tgtEntry,tgtDc,cEntry,cDc)=>{
     saveHistory();
     // 3コマ回転前にSupabaseバックアップ（復元可能にする）
-    sbSaveBackup(saveRef.current,'3コマ回転前の自動バックアップ').catch(e=>console.error('chain backup failed',e));
+    STORE.saveBackup(saveRef.current,'3コマ回転前の自動バックアップ').catch(e=>console.error('chain backup failed',e));
     if(!dateMode){
       setBase(p=>p.map(e=>{
         if(e.id===srcEntry.id)return{...e,day:tgtDc.day,period:tgtDc.period};
@@ -3363,7 +3490,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   });
   // 玉突き連鎖を実行（全手を一度のsetBaseで適用 → undo一回で戻せる）
   const executeFillHoleChain=(chain)=>{
-    sbSaveBackup(saveRef.current,'玉突き移動前の自動バックアップ').catch(e=>console.error('fillhole backup failed',e));
+    STORE.saveBackup(saveRef.current,'玉突き移動前の自動バックアップ').catch(e=>console.error('fillhole backup failed',e));
     const moveMap=new Map(chain.steps.map(s=>[s.entry.id,s.to]));
     setBaseH(p=>p.map(e=>{
       const to=moveMap.get(e.id);
@@ -5060,7 +5187,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   const executeDest=(cand)=>{
     const moves=cand?.moves||[];
     if(!moves.length)return;
-    try{sbSaveBackup(saveRef.current,'行き先の提案で移動する前の自動バックアップ').catch(e=>console.error('dest backup failed',e));}catch(_){}
+    try{STORE.saveBackup(saveRef.current,'行き先の提案で移動する前の自動バックアップ').catch(e=>console.error('dest backup failed',e));}catch(_){}
     const _cn=id=>classes.find(c=>c.id===id)?.name||id;
     const lbl=e=>`${e.subject}（${(e.classIds||[]).map(_cn).join('・')}）`;
     const sl=dc=>dateMode?{date:dc.date,period:dc.period}:{day:dc.day,period:dc.period};
@@ -5156,7 +5283,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       <div style={{textAlign:"center",color:"#1E3A5F"}}>
         <div style={{fontSize:40,marginBottom:16}}>📚</div>
         <div style={{fontSize:16,fontWeight:700,marginBottom:8}}>時間割データを読み込んでいます...</div>
-        <div style={{fontSize:12,color:"#64748B"}}>Supabaseに接続中</div>
+        <div style={{fontSize:12,color:"#64748B"}}>{STORE.kind==="sheets"?"スプレッドシートを読んでいます（はじめて開いたときは、10〜20秒かかります）":"Supabaseに接続中"}</div>{/* 【v8_8_3】スプレッドシート版の文字 */}
       </div>
     </div>
   );
@@ -5318,6 +5445,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       })()}
 
       {/* ── 移動サマリー通知（複数コマの移動内容）── */}
+      {sheetConflicts&&<SheetConflictPanel conflicts={sheetConflicts} current={saveRef.current} classes={classes} teachers={teachers} onResolve={resolveSheetConflicts}/>}{/* 【v8_8_2】 */}
       {moveNotice&&(
         <div onClick={()=>{clearTimeout(moveNoticeTimerRef.current);setMoveNotice(null);}}
           onMouseEnter={()=>clearTimeout(moveNoticeTimerRef.current)} /* 【v8_7_42】乗せている間は消さない */
@@ -5400,6 +5528,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           :(saveConflict
             ?<span onClick={()=>window.location.reload()} title={saveConflict==="auth"?"保存できませんでした（ログイン切れなど）。クリックで再読み込みします":"ほかの人（または別のタブ）が先に保存しました。クリックで再読み込みします"}
                style={{background:"#DC2626",borderRadius:4,padding:"2px 8px",fontSize:11,flexShrink:0,cursor:"pointer",fontWeight:700}}>⚠ 保存停止中・要再読込</span>
+            :sheetConflicts
+            ?<span title="ほかの人と同じところを変えました。右の画面で、どちらの内容にするかを選ぶと保存します" style={{background:"#DC2626",borderRadius:4,padding:"2px 8px",fontSize:11,flexShrink:0,fontWeight:700}}>⚠ 競合 {sheetConflicts.length}件・保存待ち</span>
             :saving
             ?<span style={{background:"#F59E0B",borderRadius:4,padding:"2px 8px",fontSize:11,flexShrink:0}}>💾 保存中</span>
             :<span title={`保存済み${hasUnpublished?"":"・公開済み"}${nConfl>0?"":"・重複なし"}`} style={{background:"#22C55E",borderRadius:4,padding:"2px 8px",fontSize:11,flexShrink:0,whiteSpace:"nowrap"}}>✓ 保存済{hasUnpublished?"":"・公開済"}{nConfl>0?"":"・重複なし"}</span>)
@@ -6068,7 +6198,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         <BackupRestoreModal
           onRestore={async(id)=>{
             try{
-              const rawB=await sbRestoreBackup(id);
+              const rawB=await STORE.restoreBackup(id);
               if(!rawB){alert('データが見つかりませんでした。');return;}
               // 【v8_7_88】鍵のかかったバックアップは、今の鍵で氏名にもどす。もどせないときは、先生の欄が ID になる
               const{data:d,state:bState}=await unsealData(rawB,NAME_VAULT.key);
@@ -7572,7 +7702,7 @@ function SetupModal({schoolName,setSchoolName,adminEmails,setAdminEmails,classes
   const[adminBusy,setAdminBusy]=useState(false);
   const[adminErr,setAdminErr]=useState("");
   const reloadAdmins=async()=>{
-    try{const rows=await sbListAdmins();setAdminList(Array.isArray(rows)?rows.map(r=>r.email):[]);}
+    try{const rows=await STORE.listAdmins();setAdminList(Array.isArray(rows)?rows.map(r=>r.email):[]);}
     catch(e){setAdminErr("一覧の取得に失敗しました");setAdminList([]);}
   };
   useEffect(()=>{reloadAdmins();},[]);
@@ -7584,7 +7714,7 @@ function SetupModal({schoolName,setSchoolName,adminEmails,setAdminEmails,classes
     if((adminList||[]).map(normEmail).includes(email)){setAdminErr("すでに登録されています");return;}
     setAdminBusy(true);
     try{
-      const res=await sbAddAdmin(email);
+      const res=await STORE.addAdmin(email);
       if(!res.ok&&res.status!==201){setAdminErr("追加できませんでした（権限をご確認ください）");}
       else{setNewEmail("");await reloadAdmins();}
     }catch(e){setAdminErr("追加に失敗しました");}
@@ -7596,7 +7726,7 @@ function SetupModal({schoolName,setSchoolName,adminEmails,setAdminEmails,classes
     if(!window.confirm(email+" を管理者から削除しますか？\nこの人はログインして編集できなくなります。"))return;
     setAdminBusy(true);
     try{
-      const res=await sbRemoveAdmin(email);
+      const res=await STORE.removeAdmin(email);
       if(!res.ok&&res.status!==204){setAdminErr("削除できませんでした");}
       else{await reloadAdmins();}
     }catch(e){setAdminErr("削除に失敗しました");}
@@ -8002,7 +8132,7 @@ function BackupRestoreModal({onRestore,onClose}){
   const[error,setError]=useState(null);
 
   useEffect(()=>{
-    sbListBackups()
+    STORE.listBackups()
       .then(rows=>{
         if(Array.isArray(rows)){
           setList(rows);
@@ -8028,11 +8158,7 @@ function BackupRestoreModal({onRestore,onClose}){
     const newLabel=pinned
       ?(row.label||'').replace(/^📌\s*/,'')
       :'📌 '+(row.label||'(ラベルなし)');
-    await sbFetch(`/rest/v1/timetable_backups?id=eq.${row.id}`,{
-      method:'PATCH',
-      headers:{'Prefer':'return=minimal'},
-      body:JSON.stringify({label:newLabel}),
-    });
+    await STORE.renameBackup(row.id,newLabel); // 【v8_8_0】
     setList(p=>p.map(r=>r.id===row.id?{...r,label:newLabel}:r));
   };
 
@@ -8041,7 +8167,7 @@ function BackupRestoreModal({onRestore,onClose}){
     if(isPinned(row)){alert('📌 固定されたバックアップは削除できません。\nまずピンを外してください。');return;}
     if(!window.confirm('このバックアップを削除しますか？'))return;
     setDeleting(row.id);
-    await sbDeleteBackup(row.id);
+    await STORE.deleteBackup(row.id);
     setList(p=>p.filter(r=>r.id!==row.id));
     setDeleting(null);
   };
@@ -8302,7 +8428,7 @@ function BackupDropdown({saveRef,saving,setSaving,setBackupModal,base,setBase,ch
               if(label===null)return;
               setSaving(true);
               try{
-                await sbSaveBackup(saveRef.current,label||'手動バックアップ');
+                await STORE.saveBackup(saveRef.current,label||'手動バックアップ');
                 alert('バックアップを保存しました。');
               }catch(e){
                 alert('バックアップの保存に失敗しました。');
@@ -8357,7 +8483,7 @@ function BackupDropdown({saveRef,saving,setSaving,setBackupModal,base,setBase,ch
               );
               if(ok!=="クリア")return;
               setSaving(true);
-              try{await sbSaveBackup(saveRef.current,'変更クリア直前の自動バックアップ');}
+              try{await STORE.saveBackup(saveRef.current,'変更クリア直前の自動バックアップ');}
               catch(e){console.error('backup before clear failed',e);}
               setSaving(false);
               setChanges([]);
@@ -8382,7 +8508,7 @@ function BackupDropdown({saveRef,saving,setSaving,setBackupModal,base,setBase,ch
               );
               if(ok!=="リセット")return;
               setSaving(true);
-              try{await sbSaveBackup(saveRef.current,'リセット直前の自動バックアップ');}
+              try{await STORE.saveBackup(saveRef.current,'リセット直前の自動バックアップ');}
               catch(e){console.error('backup before reset failed',e);}
               setSaving(false);
               setBase(genBase());
@@ -9257,7 +9383,7 @@ function QrBox({url,color}){
 }
 
 function UrlManageModal({classes,onClose}){
-  const BASE_URL=window.location.origin+window.location.pathname;
+  const BASE_URL=(STORE.viewUrlBase&&STORE.viewUrlBase())||(window.location.origin+window.location.pathname); // 【v8_8_1】スプレッドシート版は Apps Script の URL
   const[tokens,setTokens]=React.useState([]);
   const[loading,setLoading]=React.useState(true);
   const[generating,setGenerating]=React.useState(null);
@@ -9265,14 +9391,14 @@ function UrlManageModal({classes,onClose}){
   const[qrUrl,setQrUrl]=React.useState(null); // QRコード表示中のURL
 
   React.useEffect(()=>{
-    sbListTokens().then(rows=>{setTokens(Array.isArray(rows)?rows:[]);setLoading(false);});
+    STORE.listTokens().then(rows=>{setTokens(Array.isArray(rows)?rows:[]);setLoading(false);});
   },[]);
 
   const genUrl=async(type,classId=null)=>{
     const key=type+(classId||"");
     setGenerating(key);
     const token=genToken();
-    await sbSaveToken(token,type,classId);
+    await STORE.saveToken(token,type,classId);
     const longUrl=`${BASE_URL}?t=${token}`;
     const shortUrl=longUrl; // 【v8_7_35】外部短縮サービスへのトークン送信を廃止（shortenUrlは不使用化）
     const newRow={token,type,class_id:classId,short_url:shortUrl,created_at:new Date().toISOString()};
@@ -9281,7 +9407,7 @@ function UrlManageModal({classes,onClose}){
   };
 
   const deleteToken=async(token)=>{
-    await sbDeleteToken(token);
+    await STORE.deleteToken(token);
     setTokens(p=>p.filter(r=>r.token!==token));
   };
 
@@ -9335,8 +9461,8 @@ function UrlManageModal({classes,onClose}){
 
         <div style={{overflowY:"auto",flex:1,padding:"16px 20px",display:"flex",flexDirection:"column",gap:20}}>
 
-          {/* 【v8_7_88】氏名の鍵 */}
-          <div style={{border:"1px solid #C7D2FE",background:"#EEF2FF",borderRadius:8,padding:"10px 12px",fontSize:12,color:"#1E3A5F",lineHeight:1.7}}>
+          {/* 【v8_7_88】氏名の鍵（【v8_8_1】スプレッドシート版は鍵を使わないので出さない） */}
+          {STORE.sealsNames&&<div style={{border:"1px solid #C7D2FE",background:"#EEF2FF",borderRadius:8,padding:"10px 12px",fontSize:12,color:"#1E3A5F",lineHeight:1.7}}>
             <div style={{fontWeight:700,marginBottom:4}}>🔑 先生の氏名の鍵</div>
             {isNameKey(nameKey)?(
               <>
@@ -9351,7 +9477,7 @@ function UrlManageModal({classes,onClose}){
             ):(
               <div style={{color:"#B91C1C"}}>氏名の鍵がありません。画面の上の「🔑 鍵を入れる」から、鍵を入れてください。</div>
             )}
-          </div>
+          </div>}
 
           {/* 教員用URL */}
           <div>
@@ -10390,6 +10516,62 @@ function HScrollWrap({children,rel=true}){
       </div>,document.body)}
   </>);
 }
+// 【v8_8_2】スプレッドシート版：シートの1行を、人が読める1行にする（取り込みの知らせ・競合の画面）
+function sheetItemLabel(coll,o,classes,teachers){
+  if(!o)return"（消した）";
+  const cn=(ids)=>(ids||[]).map(id=>(classes||[]).find(c=>c.id===id)?.name||id).join("・");
+  const tn=(ids)=>(ids||[]).map(id=>{const t=(teachers||[]).find(x=>x.id===id);return t?t.name+"先生":id;}).join("・");
+  switch(coll){
+    case"基本時間割":return`${o.day||""}曜${o.period||""}限 ${o.subject||""}（${cn(o.classIds)}）${tn(o.teacherIds)}`;
+    case"日課変更":{const d=o.date?String(o.date).slice(5).replace("-","/"):"";return`${d} ${o.period||""}限 ${o.isBlocked?(o.note||"出張・行事"):(o.subject||"")}（${cn(o.classIds)}）${tn(o.teacherIds)}`;}
+    case"先生":return`先生：${o.name||o.id}`;
+    case"学級":return`学級：${o.name||o.id}`;
+    case"会議":return`会議：${o.name||""}（${o.day||""}曜${o.period||""}限）`;
+    default:return`設定：${coll}`;
+  }
+}
+function sheetRowLabel(row,classes,teachers){
+  let o=null;try{o=row.del||!row.data?null:JSON.parse(row.data);}catch(_){}
+  return(row.coll==="設定"?`設定：${row.id}`:sheetItemLabel(row.coll,o,classes,teachers))+(row.del?"（消した）":"");
+}
+// 【v8_8_2】スプレッドシート版：ほかの人と同じところを変えたとき、どちらの内容にするかを選ぶ画面
+function SheetConflictPanel({conflicts,current,classes,teachers,onResolve}){
+  const key=c=>c.coll+"|"+c.id;
+  const[ch,setCh]=React.useState({});
+  const mineOf=c=>{
+    if(c.coll==="設定")return current[c.id]===undefined?null:current[c.id];
+    const k={"基本時間割":"base","日課変更":"changes","先生":"teachers","学級":"classes","会議":"meetings"}[c.coll];
+    return(current[k]||[]).find(it=>String(it.id)===String(c.id))||null;
+  };
+  const theirsOf=c=>{try{return c.del||c.rev===0||!c.data?null:JSON.parse(c.data);}catch(_){return null;}};
+  const lab=(c,o)=>c.coll==="設定"?(o===null?"（無し）":`設定：${c.id}`):sheetItemLabel(c.coll,o,classes,teachers);
+  const fmt=at=>{const d=new Date(at);if(!at||isNaN(d))return"";return`（${d.getMonth()+1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2,"0")}）`;}; // 【v8_8_3】時刻が無いときは出さない
+  const done=conflicts.every(c=>ch[key(c)]);
+  const BTN=(on,color)=>({padding:"4px 10px",fontSize:12,fontWeight:700,borderRadius:6,cursor:"pointer",border:`1.5px solid ${color}`,background:on?color:"white",color:on?"white":color});
+  return(
+    <div style={{position:"fixed",top:"var(--komanavi-top,96px)",right:8,width:400,maxHeight:"calc(100vh - var(--komanavi-top,96px) - 56px)",overflowY:"auto",zIndex:700,
+      background:"white",border:"2px solid #DC2626",borderRadius:10,boxShadow:"0 8px 30px rgba(0,0,0,0.2)",padding:"12px 14px",fontFamily:"inherit"}}>
+      <div style={{fontWeight:800,fontSize:15,color:"#B91C1C"}}>⚠ ほかの人と同じところを変えました（{conflicts.length}件）</div>
+      <div style={{fontSize:12,color:"#475569",margin:"4px 0 10px",lineHeight:1.6}}>どちらの内容にするかを選んでください。選ぶまで、保存を待っています（ほかの変更は、決めたあといっしょに保存します）。</div>
+      {conflicts.map(c=>{const k=key(c),who=c.user||"ほかの人";return(
+        <div key={k} style={{border:"1px solid #E2E8F0",borderRadius:8,padding:"8px 10px",marginBottom:8,fontSize:12,lineHeight:1.6}}>
+          <div><b>あなた：</b>{lab(c,mineOf(c))}</div>
+          <div><b>{who}{fmt(c.at)}：</b>{lab(c,theirsOf(c))}</div>
+          <div style={{display:"flex",gap:6,marginTop:6,flexWrap:"wrap"}}>
+            <button onClick={()=>setCh(p=>({...p,[k]:"theirs"}))} style={BTN(ch[k]==="theirs","#0F766E")}>{who} の内容にする</button>
+            <button onClick={()=>setCh(p=>({...p,[k]:"mine"}))} style={BTN(ch[k]==="mine","#1D4ED8")}>あなたの内容にする</button>
+          </div>
+        </div>);})}
+      <div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:4}}>
+        <button onClick={()=>setCh(Object.fromEntries(conflicts.map(c=>[key(c),"theirs"])))} style={BTN(false,"#0F766E")}>全部 相手の内容にする</button>
+        <button onClick={()=>setCh(Object.fromEntries(conflicts.map(c=>[key(c),"mine"])))} style={BTN(false,"#1D4ED8")}>全部 あなたの内容にする</button>
+      </div>
+      <button disabled={!done} onClick={()=>onResolve(ch)} style={{marginTop:10,width:"100%",padding:"8px",fontSize:14,fontWeight:800,borderRadius:8,border:"none",cursor:done?"pointer":"default",background:done?"#B91C1C":"#E2E8F0",color:done?"white":"#94A3B8"}}>
+        {done?"この内容で決めて保存する":"全部選ぶと、決められます"}
+      </button>
+    </div>
+  );
+}
 function MoveStyleToggle({v,set}){
   const b=(val,label)=>(
     <button onClick={e=>{e.stopPropagation();set(val);}} title={val==="card"?"動く駒を、4行の駒カードで見せます":"動く駒を、1行の文で見せます"}
@@ -10979,7 +11161,7 @@ function IntegrityModal({base,setBase,changes,setChanges,teachers,setTeachers,cl
   const removeOneTeacher=async(tid,name)=>{
     if(!window.confirm(`先生「${name}」(${tid}) を teachers から削除しますか？\n（base/changes 内のこの先生のIDも除去されます）`))return;
     setSaving(true);
-    try{await sbSaveBackup(saveRef.current,`先生削除前バックアップ:${name}`);}catch(e){}
+    try{await STORE.saveBackup(saveRef.current,`先生削除前バックアップ:${name}`);}catch(e){}
     setSaving(false);
     setTeachers(p=>p.filter(t=>t.id!==tid));
     setBase(p=>p.map(e=>({...e,teacherIds:(e.teacherIds||[]).filter(t=>t!==tid)})).filter(e=>(e.classIds||[]).length>0));
@@ -10989,7 +11171,7 @@ function IntegrityModal({base,setBase,changes,setChanges,teachers,setTeachers,cl
   const cleanGhosts=async()=>{
     if(!window.confirm(`ゴーストID（先生${ghostT.length}件、クラス${ghostC.length}件）を base/changes から除去します。よろしいですか？`))return;
     setSaving(true);
-    try{await sbSaveBackup(saveRef.current,'ゴーストID除去前バックアップ');}catch(e){}
+    try{await STORE.saveBackup(saveRef.current,'ゴーストID除去前バックアップ');}catch(e){}
     setSaving(false);
     setBase(p=>p.map(e=>({
       ...e,
@@ -11008,7 +11190,7 @@ function IntegrityModal({base,setBase,changes,setChanges,teachers,setTeachers,cl
     if(unusedTeachers.length===0)return;
     if(!window.confirm(`未使用の先生 ${unusedTeachers.length}名（${unusedTeachers.map(t=>t.name).join('、')}）を一括削除します。よろしいですか？`))return;
     setSaving(true);
-    try{await sbSaveBackup(saveRef.current,'未使用先生一括削除前バックアップ');}catch(e){}
+    try{await STORE.saveBackup(saveRef.current,'未使用先生一括削除前バックアップ');}catch(e){}
     setSaving(false);
     const unusedIds=new Set(unusedTeachers.map(t=>t.id));
     setTeachers(p=>p.filter(t=>!unusedIds.has(t.id)));
@@ -11095,7 +11277,7 @@ function IntegrityModal({base,setBase,changes,setChanges,teachers,setTeachers,cl
                 ⚠️ base に重複エントリ {dups.length}件
                 <button onClick={async()=>{
                   setSaving(true);
-                  try{await sbSaveBackup(saveRef.current,'重複エントリ削除前バックアップ');}catch(e){}
+                  try{await STORE.saveBackup(saveRef.current,'重複エントリ削除前バックアップ');}catch(e){}
                   setSaving(false);
                   // 各スロットで最後の1件だけ残す
                   const toRemove=new Set();
@@ -11525,7 +11707,7 @@ function AdminManagerModal({currentEmail,onClose}){
 
   const reload=async()=>{
     try{
-      const rows=await sbListAdmins();
+      const rows=await STORE.listAdmins();
       setList(Array.isArray(rows)?rows.map(r=>r.email):[]);
     }catch(e){setError("一覧の取得に失敗しました");setList([]);}
   };
@@ -11541,7 +11723,7 @@ function AdminManagerModal({currentEmail,onClose}){
     if((list||[]).map(normalize).includes(email)){setError("すでに登録されています");return;}
     setBusy(true);
     try{
-      const res=await sbAddAdmin(email);
+      const res=await STORE.addAdmin(email);
       if(!res.ok&&res.status!==201){setError("追加できませんでした（権限をご確認ください）");}
       else{setInput("");await reload();}
     }catch(e){setError("追加に失敗しました");}
@@ -11555,7 +11737,7 @@ function AdminManagerModal({currentEmail,onClose}){
     if(!window.confirm(email+" を管理者から削除しますか？")){return;}
     setBusy(true);
     try{
-      const res=await sbRemoveAdmin(email);
+      const res=await STORE.removeAdmin(email);
       if(!res.ok&&res.status!==204){setError("削除できませんでした");}
       else{await reload();}
     }catch(e){setError("削除に失敗しました");}
