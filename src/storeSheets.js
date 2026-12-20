@@ -10,6 +10,10 @@
 
 export const ROW_COLLS = { base: '基本時間割', changes: '日課変更', teachers: '先生', classes: '学級', meetings: '会議' };
 export const SETTINGS = '設定';
+// 【v8_8_5】並び順に意味があるのは、学級と先生だけ（▲▼で並べ替える）。ほかは並び順を 0 にする。
+//   以前はどれも「配列の何番目か」を並び順にしていたため、1つ消すと後ろの行の並び順が全部ずれて、全部を送り直していた
+//   （授業を1つ待機に移しただけで 82件。別々の授業を消した2人が、並び順の書き換えでぶつかることもあった）
+export const ORDERED = new Set(['学級', '先生']);
 
 // 1つの配列を、行として扱えるか（全部に id があり、重なっていない）
 const rowable = (arr) => {
@@ -32,7 +36,7 @@ export function toRows(data) {
     if (arr === undefined) continue;
     if (!rowable(arr)) continue; // id の無いものが混じっていたら、設定として丸ごと保存する
     const m = {};
-    arr.forEach((it, i) => { m[String(it.id)] = { json: JSON.stringify(it), ord: i }; });
+    arr.forEach((it, i) => { m[String(it.id)] = { json: JSON.stringify(it), ord: ORDERED.has(sheet) ? i : 0 }; });
     out[sheet] = m;
   }
   const st = {};
@@ -146,6 +150,17 @@ export function makeSheetsStore(run = gasRun, boot = {}) {
     },
     // 【v8_8_2】ほかの人の変更
     // 送っていない変更があるか（あるあいだは、ほかの人の変更を取り込まない）
+    // 【v8_8_5】保存できなかったときに、ブラウザに控えるもの（送る行と、読み込んだときの rev）
+    pendingOps: (data) => diffOps(synced, toRows(data), revs),
+    // 控えておいた行を、そのまま送る（次に開いたとき）。返す：{ok, seq} か {ok:false, conflicts}
+    sendOps: async (ops) => parse(await run('saveBatch', ops)),
+    // 【v8_8_6】Supabase 版から移すとき：データ全部を、シートごとに1回でまとめて書く（今の中身は置き換える）
+    importAll: async (data) => {
+      const rows = toRows(data);
+      const out = {};
+      for (const [sheet, m] of Object.entries(rows)) out[sheet] = Object.entries(m).map(([id, v]) => ({ id, ord: v.ord, data: v.json }));
+      return parse(await run('importAll', JSON.stringify(out)));
+    },
     isMine: (rev) => mySeqs.has(Number(rev)), // このタブで書いた行か
     hasPending: (data) => diffOps(synced, toRows(data), revs).length > 0,
     // version（通し番号）より新しい行を受け取り、覚えている形（synced）を新しくする。
