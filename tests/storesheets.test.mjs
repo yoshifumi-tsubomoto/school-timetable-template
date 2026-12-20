@@ -176,3 +176,18 @@ test('競合：自分の内容にする → 上書きされる', async () => {
   const c = makeSheetsStore(sv.run); const { raw } = await c.loadData();
   assert.equal(raw.changes[0].subject, '英語');
 });
+
+test('授業を1つ消しても、送るのはその1行だけ（並び順で全部を送り直さない）', async () => {
+  const sv = fakeServer(); const a = makeSheetsStore(sv.run); await a.loadData();
+  const d = sample();
+  d.base = Array.from({ length: 30 }, (_, i) => ({ id: i + 1, day: '月', period: 1, subject: '国語', classIds: ['c1'], teacherIds: ['T1'] }));
+  let r = await a.saveData(d, 0);
+  const ops = a.pendingOps({ ...d, base: d.base.slice(1) });
+  assert.equal(ops.length, 1, '消した1行だけ');
+  assert.equal(ops[0].del, true);
+  // 2人が別々の授業を消しても、競合にならない
+  const b = makeSheetsStore(sv.run); const { raw: rb } = await b.loadData();
+  const ra = await a.saveData({ ...d, base: d.base.filter((x) => x.id !== 5) }, r.version);
+  const rb2 = await b.saveData({ ...rb, base: rb.base.filter((x) => x.id !== 20) }, r.version);
+  assert.equal(ra.ok, true); assert.equal(rb2.ok, true);
+});

@@ -180,6 +180,46 @@ function saveBatch(ops) {
   }
 }
 
+// ── データを全部読み込む（Supabase 版から移すとき）【v8_8_6】─────────────
+// json：{シート名: [{id, ord, data}]}（data は JSON の文字）。データのシートの中身を、シートごとに1回でまとめて置き換える
+// （1行ずつ書くと、日課変更が1,000件あるときに時間がかかりすぎるため）。ほかの先生は、読み込んだあとに開き直す
+function importAll(json) {
+  const user = editorOnly_();
+  const all = JSON.parse(json);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const seq = curSeq_() + 1;
+    const now = new Date();
+    const log = [];
+    Object.keys(SH).forEach((name) => {
+      const list = all[name] || [];
+      const sh = dataSheet_(name);
+      const last = sh.getLastRow();
+      if (last > 1) sh.getRange(2, 1, last - 1, sh.getLastColumn()).clearContent();
+      if (!list.length) return;
+      const from = dataCol_(name);
+      const rows = list.map((r) => {
+        let read = SH[name].map(() => '');
+        try { read = readable_(name, JSON.parse(r.data)).map(T_); } catch (err) {}
+        return [T_(r.id), seq, r.ord || 0, false, user, now].concat(read, split_(r.data).map(T_));
+      });
+      const width = Math.max.apply(null, rows.map((r) => r.length).concat([from]));
+      rows.forEach((r) => { while (r.length < width) r.push(''); });
+      sh.getRange(2, 1, rows.length, width).setValues(rows);
+      log.push([seq, name, T_('（全部）'), '読み込み ' + rows.length + '行', user, now]);
+    });
+    const lg = sheet_(LOG, ['seq', 'シート', 'id', '操作', '更新者', '更新日時']);
+    if (log.length) lg.getRange(lg.getLastRow() + 1, 1, log.length, log[0].length).setValues(log);
+    SpreadsheetApp.flush();
+    PropertiesService.getScriptProperties().setProperty('seq', String(seq));
+    CacheService.getScriptCache().remove('all_meta');
+    return JSON.stringify({ ok: true, seq: seq });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 // ── 変わったところだけ読む【v8_8_2】───────────────────────
 // since より新しい通し番号で書かれた行だけを返す。変わっていなければ、シートを開かずにすぐ返す
 function pull(since) {

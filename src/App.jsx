@@ -25,7 +25,7 @@ const STORE_KIND=(import.meta.env&&import.meta.env.VITE_STORE)==="sheets"?"sheet
 
 // ── アプリのバージョン ───────────────────────────────────────────────────────
 // ヘッダーの学校名のとなりに表示される。新しい版を出すたびにこの値を更新する。
-const APP_VERSION="8_8_4";
+const APP_VERSION="8_8_6";
 // 【v8_7_40】プレビューのときだけ、コミット番号の先頭7文字（vite.config.js で埋め込み）。本番では空
 const BUILD_TAG=(typeof __BUILD_TAG__!=="undefined"&&__BUILD_TAG__)||"";
 
@@ -1213,7 +1213,12 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   const[sheetConflicts,setSheetConflicts]=useState(null); // 【v8_8_2】スプレッドシート版：ほかの人と同じところを変えたときの一覧（選んでもらうまで保存を待つ）
   const[resaveTick,setResaveTick]=useState(0); // 【v8_8_2】競合を決めたあと、もう一度保存するための合図
   const pullSeqRef=useRef(0); // 【v8_8_2】ほかの人の変更を、どの通し番号まで受け取ったか
-  const pullNowRef=useRef(null); // 【v8_8_2】ほかの人の変更を、今すぐ受け取る関数（下の useEffect で入れる）
+  const pullNowRef=useRef(null);
+  // 【v8_8_5】スプレッドシート版：保存できなかった変更（通信が切れたなど）。{n} を出し、間を空けて送り直す。ブラウザにも控える
+  const[sheetUnsaved,setSheetUnsaved]=useState(null);
+  const retryRef=useRef({count:0,timer:null});
+  const sheetUnsavedRef=useRef(null);sheetUnsavedRef.current=sheetUnsaved;
+  const UNSAVED_KEY="komanavi-unsaved:"+((STORE.boot&&STORE.boot.url)||""); // 【v8_8_2】ほかの人の変更を、今すぐ受け取る関数（下の useEffect で入れる）
   const[saveConflict,setSaveConflict]=useState(false); // 保存を止めているか（"conflict"＝ほかの人が先に保存／"auth"＝ログイン切れなどで保存できない）
   const saveChainRef=useRef(Promise.resolve());        // 保存を1つずつ順に行う（前の保存が終わる前に次を送ると、古い版で比べて競合と誤判定するため）
 
@@ -1327,6 +1332,9 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           if(r.ok){
             lastSavedAtRef.current=r.version; // 保存できた：サーバーが返した値で版を更新
             if(STORE.kind==='sheets')setTimeout(()=>pullNowRef.current&&pullNowRef.current(),300); // 【v8_8_2】保存のあと、ほかの人の変更も受け取る
+            if(STORE.kind==='sheets'&&(retryRef.current.count||sheetUnsavedRef.current)){ // 【v8_8_5】送り直しがうまくいった
+              retryRef.current.count=0;setSheetUnsaved(null);try{localStorage.removeItem(UNSAVED_KEY);}catch(_){}
+            }
           }else if(r.reason==='conflict'&&r.conflicts){
             setSheetConflicts(r.conflicts); // 【v8_8_2】スプレッドシート版：止めずに、どちらの内容にするかを選んでもらう
           }else if(r.reason==='conflict'){
@@ -1336,7 +1344,18 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
             setSaveConflict("auth");
             alert('⚠ 保存できませんでした（ログインの期限切れなどの可能性があります）。この画面からの保存を止めました。\nページを再読み込みして、ログインし直してから、作業をやり直してください。\n（この画面で加えた直近の変更は保存されていません）');
           }
-        }catch(e){console.error('Supabase save error',e);}
+        }catch(e){
+          console.error('Supabase save error',e);
+          if(STORE.kind==='sheets'){ // 【v8_8_5】送れなかった：ブラウザに控えて、間を空けて送り直す（5秒・15秒・60秒…）
+            let ops=[];try{ops=STORE.pendingOps(saveRef.current);}catch(_){}
+            if(ops.length){
+              try{localStorage.setItem(UNSAVED_KEY,JSON.stringify({ops,at:new Date().toISOString()}));}catch(_){}
+              setSheetUnsaved({n:ops.length});
+              const R=retryRef.current;const wait=[5000,15000,60000][Math.min(R.count,2)];R.count++;
+              clearTimeout(R.timer);R.timer=setTimeout(()=>setResaveTick(t=>t+1),wait);
+            }
+          }
+        }
         setSaving(false);
       });
     },1000);
@@ -1448,6 +1467,73 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       applyPartial(Object.fromEntries([...keys].map(k=>[k,d[k]])));
     }
     setSheetConflicts(null);setResaveTick(t=>t+1);
+  };
+  // 【v8_8_5】次に開いたとき：前回送れなかった変更が控えてあれば、送るかを聞く。
+  //   送るときも行ごとの確認を通るので、そのあいだにほかの人が変えた行は送らずに知らせる。送ったあとは読み直す
+  useEffect(()=>{
+    if(STORE.kind!=='sheets'||!dbLoaded||usePublished||!isAdmin)return;
+    let saved=null;try{saved=JSON.parse(localStorage.getItem(UNSAVED_KEY)||"null");}catch(_){}
+    if(!saved||!Array.isArray(saved.ops)||!saved.ops.length)return;
+    const when=(()=>{const d=new Date(saved.at);return isNaN(d)?"":`（${d.getMonth()+1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2,"0")}）`;})();
+    setTimeout(async()=>{
+      if(!window.confirm(`前回${when}、保存できなかった変更が ${saved.ops.length}件 あります。送りますか？\n\n「キャンセル」を押すと、この変更は捨てます。`)){try{localStorage.removeItem(UNSAVED_KEY);}catch(_){}return;}
+      try{
+        const r=await STORE.sendOps(saved.ops);
+        try{localStorage.removeItem(UNSAVED_KEY);}catch(_){}
+        const r2=await STORE.loadData(); // 送ったあと（または送れなかったあと）の、いまのデータで画面を作り直す
+        pullSeqRef.current=r2.version||0;lastSavedAtRef.current=r2.version;
+        applyPartial(r2.raw);
+        if(r.ok)alert(`✅ 前回の変更 ${saved.ops.length}件 を保存しました。`);
+        else{
+          const cs=r.conflicts||[];
+          alert(`⚠ 前回の変更のうち、ほかの人がそのあと変えた ${cs.length}件 があったため、前回の変更は送りませんでした（全部書くか、全部書かないか）。\nいまの時間割で、必要なら、もう一度変えてください。\n\n`+cs.slice(0,8).map(c=>"・"+sheetRowLabel(c,saveRef.current.classes,saveRef.current.teachers)).join("\n"));
+        }
+      }catch(e){alert("前回の変更を送れませんでした。通信を確かめて、ページを読み込み直してください。");}
+    },500);
+  },[dbLoaded]);
+  // 【v8_8_5】未保存のままページを閉じようとしたら、ブラウザの「このページを離れますか」を出す
+  useEffect(()=>{
+    if(STORE.kind!=='sheets')return;
+    const h=e=>{if(sheetUnsavedRef.current){e.preventDefault();e.returnValue="";}};
+    window.addEventListener("beforeunload",h);
+    return()=>window.removeEventListener("beforeunload",h);
+  },[]);
+  // 【v8_8_6】版を移す（Supabase 版 ⇄ スプレッドシート版）
+  // 書き出し：画面の中のデータ（氏名は鍵をもどした形）を、ファイルに保存する
+  const exportForSheets=()=>{
+    if(nameLock){alert("先生の氏名の鍵がないため、書き出せません。画面の上の「🔑 鍵を入れる」から鍵を入れてください。");return;}
+    if(!window.confirm("時間割のデータ（先生の氏名も読める形）を、ファイルに保存します。\nこのファイルは、もう一方の版に読み込んだら消してください（学校の外のサービスに送らないでください）。"))return;
+    const d=new Date(),ymd=`${d.getFullYear()}${String(d.getMonth()+1).padStart(2,"0")}${String(d.getDate()).padStart(2,"0")}`;
+    const blob=new Blob([JSON.stringify({format:"komanavi-export",version:APP_VERSION,exportedAt:d.toISOString(),data:saveRef.current})],{type:"application/json"});
+    const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=`komanavi-export-${ymd}.json`;document.body.appendChild(a);a.click();
+    setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},1000);
+  };
+  // 読み込み：ファイルを選ぶ → 確かめる → スプレッドシート版は Apps Script がシートごとにまとめて書いて読み直す／Supabase 版は画面に入れて、ふだんの自動保存で保存する
+  const importFromFile=()=>{
+    const inp=document.createElement("input");inp.type="file";inp.accept=".json,application/json";
+    inp.onchange=async()=>{
+      const f=inp.files&&inp.files[0];if(!f)return;
+      let j;try{j=JSON.parse(await f.text());}catch(_){alert("ファイルを読めませんでした（コマナビで書き出した .json ファイルを選んでください）");return;}
+      const d=j&&j.format==="komanavi-export"?j.data:null;
+      if(!d||!Array.isArray(d.base)){alert("コマナビで書き出したファイルではないようです。");return;}
+      const n=(k)=>Array.isArray(d[k])?d[k].length:0;
+      if(!window.confirm(`このファイルのデータで、今の時間割のデータを全部置き換えます。\n\n・学校名：${d.schoolName||"（なし）"}\n・学級 ${n("classes")}・先生 ${n("teachers")}・基本時間割 ${n("base")}・日課変更 ${n("changes")}・会議 ${n("meetings")}\n・書き出した日：${(j.exportedAt||"").slice(0,10)}（${j.version||""}）\n\n今の中身は、置き換える前に、自動でバックアップを取ります。ほかの先生が開いているときは、読み込んだあとに開き直してもらってください。`))return;
+      try{
+        try{await STORE.saveBackup(saveRef.current,"読み込む前の自動バックアップ");}catch(_){}
+        if(STORE.kind==="sheets"){
+          await STORE.importAll(d); // スプレッドシート版：シートごとに1回でまとめて書いて、読み直す
+          const r2=await STORE.loadData();
+          pullSeqRef.current=r2.version||0;lastSavedAtRef.current=r2.version;
+          applyPartial(r2.raw);
+        }else{
+          if(nameLock)throw new Error("先生の氏名の鍵がないため、保存できません。先に「🔑 鍵を入れる」から鍵を入れてください");
+          applyPartial(d); // Supabase 版：画面に入れると、ふだんの自動保存で保存する（氏名には鍵をかける）
+        }
+        setHasUnpublished(true); // 中身が変わったので、公開し直してもらう
+        alert(`✅ 読み込みました（基本時間割 ${n("base")}・日課変更 ${n("changes")}）。\n書き出したファイルは、消してください。`);
+      }catch(e){alert("読み込めませんでした："+(e&&e.message||e));}
+    };
+    inp.click();
   };
   const saveHistory=()=>{}; // useEffect自動保存に統一（後方互換のため残す）
   const setBaseH=fn=>setBase(fn);
@@ -5528,6 +5614,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           :(saveConflict
             ?<span onClick={()=>window.location.reload()} title={saveConflict==="auth"?"保存できませんでした（ログイン切れなど）。クリックで再読み込みします":"ほかの人（または別のタブ）が先に保存しました。クリックで再読み込みします"}
                style={{background:"#DC2626",borderRadius:4,padding:"2px 8px",fontSize:11,flexShrink:0,cursor:"pointer",fontWeight:700}}>⚠ 保存停止中・要再読込</span>
+            :sheetUnsaved
+            ?<span title="通信が切れたなどで、保存できていない変更があります。間を空けて、自動で送り直しています（ブラウザにも控えてあります）" style={{background:"#EA580C",borderRadius:4,padding:"2px 8px",fontSize:11,flexShrink:0,fontWeight:700}}>⚠ 未保存 {sheetUnsaved.n}件（送り直し中）</span>
             :sheetConflicts
             ?<span title="ほかの人と同じところを変えました。右の画面で、どちらの内容にするかを選ぶと保存します" style={{background:"#DC2626",borderRadius:4,padding:"2px 8px",fontSize:11,flexShrink:0,fontWeight:700}}>⚠ 競合 {sheetConflicts.length}件・保存待ち</span>
             :saving
@@ -5571,6 +5659,11 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           {section:"設定"},
           {icon:"⚙",label:"学校の初期設定",desc:"学級・教科・教員・担当など",color:"#1E3A5F",hover:"#F1F5F9",onClick:()=>setSetupOpen(true)},
           {icon:"📋",label:"会議管理",desc:"会議の登録・編集",color:"#6D28D9",hover:"#F5F3FF",badge:meetings.length,onClick:()=>setMeetingModal(true)},
+          // 【v8_8_6】版を移す（Supabase 版 ⇄ スプレッドシート版）：どちらの版にも、書き出しと読み込みを出す
+          ...(isAdmin&&!usePublished?[ // 体験版でも使える（保存されないので、読み込みを安全に試せる）
+            {icon:"📤",label:"データを書き出す",desc:STORE.kind==="sheets"?"Supabase 版へ移すとき（ファイルに保存）":"スプレッドシート版へ移すとき（ファイルに保存）",color:"#0F766E",hover:"#F0FDFA",onClick:exportForSheets},
+            {icon:"📥",label:"データを読み込む",desc:STORE.kind==="sheets"?"Supabase 版から書き出したファイル":"スプレッドシート版から書き出したファイル",color:"#0F766E",hover:"#F0FDFA",onClick:importFromFile},
+          ]:[]),
         ]}/>
         {/* ── バックアップ（本番のみ。今までどおり別のボタン）── */}
         {!isDemo&&<BackupDropdown saveRef={saveRef} saving={saving} setSaving={setSaving} setBackupModal={setBackupModal} base={base} setBase={setBase} changes={changes} setChanges={setChanges} teachers={teachers} setTeachers={setTeachers} classes={classes} setBench={setBench} openIntegrity={()=>setIntegrityModal({open:true})}/>}
@@ -7870,7 +7963,20 @@ function SetupModal({schoolName,setSchoolName,adminEmails,setAdminEmails,classes
                 </div>
               </div>
 
-              {!isDemo&&(<>
+              {/* 【v8_8_6】スプレッドシート版：編集できる人は、スプレッドシートの「共有」で決める（ここでは足したり消したりしない） */}
+              {!isDemo&&STORE.kind==="sheets"&&(<>
+              <label style={{display:"block",fontSize:12,fontWeight:700,color:"#475569",marginBottom:6}}>編集できる人</label>
+              <div style={{fontSize:12,color:"#334155",marginBottom:8,lineHeight:1.7,background:"#F0FDFA",border:"1px solid #99F6E4",borderRadius:6,padding:"8px 10px"}}>
+                スプレッドシート版では、<b>スプレッドシートの「共有」</b>で編集者にした人が、時間割を編集できます。足すときは、スプレッドシートを開いて、右上の「<b>共有</b>」から、その先生を<b>編集者</b>にしてください（共有ドライブなら、共有ドライブのメンバーにする）。<br/>
+                共有ドライブで、メンバーなのに「編集の権限がありません」と出るときは、スプレッドシートに「<b>編集できる人</b>」というシートを作り、A列にアドレスを書いてください。足したあと、反映まで最大5分かかります。
+              </div>
+              <div style={{fontSize:11,color:"#64748B",marginBottom:4}}>いま編集できる人</div>
+              <div style={{display:"flex",flexDirection:"column",gap:4,marginBottom:12}}>
+                {adminList===null&&<div style={{fontSize:12,color:"#94A3B8",padding:"6px 4px"}}>読み込み中…</div>}
+                {adminList!==null&&adminList.map(m=><div key={m} style={{fontSize:13,color:"#1E293B",padding:"4px 8px",background:"#F8FAFC",border:"1px solid #E2E8F0",borderRadius:5}}>{m}</div>)}
+              </div>
+              </>)}
+              {!isDemo&&STORE.kind!=="sheets"&&(<>
               <label style={{display:"block",fontSize:12,fontWeight:700,color:"#475569",marginBottom:6}}>管理者メールアドレス</label>
               <div style={{fontSize:11,color:"#64748B",marginBottom:8,lineHeight:1.6}}>登録したメールアドレスの人が、Googleでログインすると<b>時間割を編集できる管理者</b>になります。</div>
               <div style={{display:"flex",flexDirection:"column",gap:4,marginBottom:8}}>
