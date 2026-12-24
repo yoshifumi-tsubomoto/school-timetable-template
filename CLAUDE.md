@@ -8,7 +8,7 @@
 1. コードを書く前に `spec/SPEC.md` の 1〜4章を読む。`src/App.jsx` は約870KBあるので、全部は読まずに検索で探す。
 2. 新しいブランチで作業する（zip のときは `src/` を `moto/src/` に写す）。
 3. 頼まれたところだけを直し、`// 【自校】` の印を付ける。整形や書き直しはしない。
-4. 直したら `npm run build` と `node --test tests/storesheets.test.mjs`。`npm run dev` の `/?demo=1` で動きを確かめる。
+4. 直したら `npm run build` と `node --test tests/*.test.mjs`。`npm run dev` の `/?demo=1` で動きを確かめる。
 5. 本番の Supabase のデータには、さわらない。
 6. 終わったら、どう入れるか、何を試すか、確かめていないことを伝える。入れ方は `guide/kaizou.md`。
 

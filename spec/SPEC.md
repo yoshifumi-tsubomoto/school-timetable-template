@@ -1,6 +1,6 @@
 # コマナビ 仕様書（直したい先生と、手伝う Claude のために）
 
-**対象の版：v8_8_6**（ソースコード：`src/`・`gas/`・`supabase/`）
+**対象の版：v8_8_7**（ソースコード：`src/`・`gas/`・`supabase/`）
 
 この仕様書とソースコードを Claude に渡し、「こう直したい」と頼むためのものです。
 
@@ -19,7 +19,7 @@
 3. 直す前の `src/` を残す。Git なら新しいブランチで作業する。zip から始めたときは `moto/src/` に写す。
 4. 似た機能を探し、まねて作る。頼まれていないところは直さない。ファイル全体の書き直し・整形はしない（新しい版が出たときに、入れ直せなくなる）。
 5. 直したところに `// 【自校】〇〇のため` と書く（あとで探せるように）。
-6. `npm install` のあと、`npm run build` と `node --test tests/storesheets.test.mjs` を通す。`npm run dev` で `/?demo=1` を開き、体験版で動きを確かめる。
+6. `npm install` のあと、`npm run build` と `node --test tests/*.test.mjs` を通す。`npm run dev` で `/?demo=1` を開き、体験版で動きを確かめる。
 7. 先生に、①何ができるようになったか、②何を入れ替えるか、③どこで何を試すか、④確かめていないこと、を伝える。
 
 ### 1-2. 外してはいけない守り
@@ -55,6 +55,7 @@
 | `gas/Code.gs` | スプレッドシート版のサーバー |
 | `supabase/setup.sql` | Supabase の表と決まり（最初の1回だけ実行） |
 | `tests/storesheets.test.mjs` | 保存の試験 |
+| `tests/viewlesson.test.mjs` | 見る人の画面に出す授業の試験 |
 
 ### 画面の入口
 `AuthWrapper` が、アドレスとログインで出す画面を決める。
@@ -80,7 +81,7 @@
 | `schoolSlots`・`abWeekBase` | 使う曜日と時限・A週の基準の月曜 |
 
 - ある日のある時限の授業は、`base` と `changes` と `dayPatterns` を合わせて決まる。自分で計算せず、`lessonsAtOf`・`baseLessonsOf`・`chgAtOf`・`baseAtOf` を使う。
-  - **生徒が見る画面（`StudentView` の `getEntry`）だけは、`base` と `changes` を自分で見ている。** 日課の振り替え（`dayPatterns`）・A週B週・「元の授業を隠す印」（`_removed`）は反映されない。この画面を直すときは、先生に伝え、いっしょに直すかを聞く。
+  - 見る人の画面（`StudentView`・`TeacherView`・`exportHtml`・`exportTeacherHtml`）に出す授業は、`viewLessonAt` の1か所で決めている。日課の振り替え・A週B週・「元の授業を隠す印」（`_removed`）・出張と補欠を反映する。書き出す HTML にも文字にして入れるので、**この関数の中で、外の関数や変数を使わない**。直したら `node --test tests/viewlesson.test.mjs` を通す。
 - 項目を足すときは、**古いデータにその項目がなくても動く**ように読む（`x.memo||""`）。既にある項目の名前と意味は変えない。
 - 配列は書きかえずに、新しい配列を作って `setBase`・`setChanges` に渡す（速くするための控えが、配列ごとに作られているため）。
 - スプレッドシート版は `src/storeSheets.js` の `ROW_COLLS` の5つ（基本時間割・日課変更・先生・学級・会議）が1つ1行、ほかは「設定」シートにキーごとに入る。新しいまとまりを足したら、保存と読み込みの両方に入っているかを確かめる。
@@ -103,7 +104,7 @@ grep -nE "^(export )?(default )?function |^// ── " src/App.jsx
 | 学級・教科・先生・使う時限 | 直さなくてよい。画面の「初期設定」で変えられる |
 | 教科の色 | `SC` |
 | 会議の種類の色 | `MTG_TYPE_COLORS` |
-| 生徒が見る画面 | `StudentView`・`exportHtml` |
+| 生徒が見る画面 | `StudentView`・`exportHtml`（出す授業は `viewLessonAt`） |
 | 先生が見る画面 | `TeacherView`・`exportTeacherHtml` |
 | 授業を直す小さな窓 | `EditModal` |
 | 初期設定 | `SetupModal` |
@@ -116,12 +117,12 @@ grep -nE "^(export )?(default )?function |^// ── " src/App.jsx
 - **7時間目を足す**：時限は1〜6で決め打ち（`PERIODS`、`PERIODS_SV`・`PERIODS_TV`・`PERIODS_P`、`[1,2,3,4,5,6]`、HTML に書き出すところの `<=6`）。すべて直し、入れ替え・提案・印刷・閲覧の画面を、1つずつ確かめる必要がある。
 - **ドラッグ・重複の検出・玉突き・3コマ回転**：1か所を直すと、ほかの提案の結果も変わる。
 
-直したら、`APP_VERSION` を `"8_8_6自校"` のようにして、見分けられるようにする。
+直したら、`APP_VERSION` を `"8_8_7自校"` のようにして、見分けられるようにする。
 
 ---
 
 ## 5. 確かめ方
-- `npm run build`・`node --test tests/storesheets.test.mjs`
+- `npm run build`・`node --test tests/*.test.mjs`
 - `npm run dev` →（表示されたアドレス）`/?demo=1`。架空の学校のデータで、直した機能と、いつもの操作（ドラッグで入れ替え・日課変更・元に戻す）を試す。**体験版は保存しないので、保存と公開は確かめられない。** 配った URL の画面（`?t=`・`?class=`）も、体験版では開けない。生徒が見る画面は、「☰ メニュー」→「生徒ビュー」で確かめる。
 - Supabase 版は、ブランチを GitHub に入れると、Vercel が確かめ用のアドレス（Preview）を作る。最後に `/?demo=1` を付けて開く。付けずにログインすると、本物の時間割につながる。
 - スプレッドシート版は、テスト用のスプレッドシートを作って `gas/README.md` の手順で置き、保存まで確かめる。
@@ -130,4 +131,4 @@ grep -nE "^(export )?(default )?function |^// ── " src/App.jsx
 [guide/kaizou.md](../guide/kaizou.md)。入れ直すときは、もとの版と直した版のちがい（`git diff` か `moto/src` との差、`【自校】` の印）を出し、新しい `App.jsx` に1つずつ入れ直す。新しい `App.jsx` に古い `App.jsx` を上書きしない。
 
 ## 7. ライセンス
-Apache License 2.0。著者名（坪本 吉史）を残す。人に渡すときは、もとの版（v8_8_6）と、どこを変えたかを書く。
+Apache License 2.0。著者名（坪本 吉史）を残す。人に渡すときは、もとの版（v8_8_7）と、どこを変えたかを書く。

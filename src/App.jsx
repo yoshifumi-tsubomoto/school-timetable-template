@@ -25,7 +25,7 @@ const STORE_KIND=(import.meta.env&&import.meta.env.VITE_STORE)==="sheets"?"sheet
 
 // ── アプリのバージョン ───────────────────────────────────────────────────────
 // ヘッダーの学校名のとなりに表示される。新しい版を出すたびにこの値を更新する。
-const APP_VERSION="8_8_6";
+const APP_VERSION="8_8_7";
 // 【v8_7_40】プレビューのときだけ、コミット番号の先頭7文字（vite.config.js で埋め込み）。本番では空
 const BUILD_TAG=(typeof __BUILD_TAG__!=="undefined"&&__BUILD_TAG__)||"";
 
@@ -5343,6 +5343,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       teachers={teachers}
       base={base}
       changes={changes}
+      dayPatterns={dayPatterns}
+      abWeekBase={abWeekBase}
       isLocked={true}
       lockedClassId={classParam}
       publishedAt={publishedAt}
@@ -5358,6 +5360,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       teachers={teachers}
       base={base}
       changes={changes}
+      dayPatterns={dayPatterns}
+      abWeekBase={abWeekBase}
       publishedAt={publishedAt}
       onExit={null}
       onLogout={onLogout}
@@ -5381,6 +5385,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       teachers={teachers}
       base={base}
       changes={changes}
+      dayPatterns={dayPatterns}
+      abWeekBase={abWeekBase}
       isLocked={false}
       lockedClassId={null}
       onExit={()=>setStudentMode(false)}
@@ -5394,6 +5400,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       teachers={teachers}
       base={base}
       changes={changes}
+      dayPatterns={dayPatterns}
+      abWeekBase={abWeekBase}
       onExit={()=>setTeacherMode(false)}
     />
   );
@@ -6565,8 +6573,44 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
   );
 }
 
+// 【v8_8_7】見る人の画面（生徒・先生の閲覧画面と、書き出した HTML）で、その日・その時限に出す授業を1つ決める。
+//   日課の振り替え（dayPatterns）・A週B週（abWeekBase）・別の時間へ動かした印（_removed）を反映する。数え方は lessonsAtOf と同じ。
+//   kind＝"c"（学級）・"t"（先生）、id＝その番号。sv＝{base,changes,dayPatterns,abWeekBase}。
+//   書き出す HTML に、この関数を文字にしてそのまま入れる（toString）ので、外の関数や変数を使わないこと。
+function viewLessonAt(sv,date,period,kind,id){
+  const has=e=>((kind==="t"?e.teacherIds:e.classIds)||[]).indexOf(id)>=0;
+  const at=ds=>new Date(ds+"T00:00:00");
+  const w=at(date).getDay();
+  if(w<1||w>5)return null;
+  const dow="月火水木金".charAt(w-1);
+  const pt=(sv.dayPatterns||[]).find(x=>x.date===date),pp=pt&&pt.periods&&pt.periods[String(period)];
+  const pd=(pp&&pp.day)||(pt&&pt.useDay)||dow,pq=pp&&pp.period!=null?pp.period:period;
+  const custom=pd!==dow||pq!==period;
+  let ab=null;
+  if(sv.abWeekBase){const m=at(date);m.setDate(m.getDate()+1-w);ab=Math.round((m-at(sv.abWeekBase))/604800000)%2===0?"A":"B";}
+  const here=(sv.changes||[]).filter(c=>c.date===date&&c.period===period);
+  const rem=here.filter(c=>c._removed),chg=here.filter(c=>!c._removed);
+  const changed=c=>Object.assign({},c,{_ch:true});
+  const bases=(sv.base||[]).filter(b=>b.day===pd&&b.period===pq&&has(b)&&(!b.altWeek||!ab||b.altWeek===ab));
+  // 学級の行事・休み（先生の無い印）。振り替えた時間では、振り替えの授業を先に出す（管理者の画面と同じ）
+  const event=chg.find(c=>c.isBlocked&&!(c.teacherIds||[]).length&&(has(c)||(kind==="t"&&bases.some(b=>(b.classIds||[]).some(x=>(c.classIds||[]).indexOf(x)>=0)))));
+  if(event&&!custom)return changed(event);
+  // 変更の授業。担当の先生がみな出張などのときは、授業として出さない（補欠が入っていれば、補欠を出す）
+  const off=chg.filter(c=>c.isBlocked&&has(c)&&(c.teacherIds||[]).length);
+  const away=c=>(c.teacherIds||[]).length>0&&c.teacherIds.every(t=>off.some(o=>o.teacherIds.indexOf(t)>=0));
+  const lesson=chg.find(c=>!c.isBlocked&&has(c)&&!away(c));
+  if(lesson)return changed(lesson);
+  if(off.length&&!custom)return changed(off[0]);
+  const hidden=b=>rem.some(r=>(r.classIds||[]).some(x=>(b.classIds||[]).indexOf(x)>=0)
+    &&(!(r.teacherIds||[]).length||r.teacherIds.some(t=>(kind==="t"?[id]:b.teacherIds||[]).indexOf(t)>=0)));
+  const b=bases.find(x=>!x.isBlocked&&!hidden(x));
+  if(b)return custom?changed(b):b;
+  const mark=event||off[0];
+  return mark?changed(mark):null;
+}
+
 // ── exportHtml ────────────────────────────────────────────────────────────────
-function exportHtml(schoolName,classes,teachers,base,changes,cid,label){
+function exportHtml(schoolName,classes,teachers,base,changes,cid,label,dayPatterns,abWeekBase){
   const isAll=!cid;
   const cls=classes.find(c=>c.id===cid);
   const clsName=label||(cls?cls.name:cid);
@@ -6617,6 +6661,8 @@ function exportHtml(schoolName,classes,teachers,base,changes,cid,label){
   const scriptContent=[
     'var B='+JSON.stringify(baseEntries)+';',
     'var C='+JSON.stringify(changesFiltered)+';',
+    'var viewLessonAt='+viewLessonAt.toString()+';',
+    'var SV={base:B,changes:C,dayPatterns:'+JSON.stringify(dayPatterns||[])+',abWeekBase:'+JSON.stringify(abWeekBase||"")+'};',
     'var T='+JSON.stringify(teachers.map(t=>({id:t.id,name:t.name})))+';',
     'var SC='+SC+';',
     isAll?'var CLS='+JSON.stringify(classes.map(c=>({id:c.id,name:c.name})))+';':'',
@@ -6630,7 +6676,7 @@ function exportHtml(schoolName,classes,teachers,base,changes,cid,label){
     'function dw(ds){var w=new Date(ds+"T00:00:00").getDay();return w>=1&&w<=5?["月","火","水","木","金"][w-1]:null;}',
     'function tn(id){var t=T.find(function(x){return x.id===id;});return t?t.name:id;}',
     'function gc(s){return SC[s]||"#F8F8F8";}',
-    'function ge(day,date,p){if(dm){var chgs=C.filter(function(c){return c.date===date&&c.period===p&&(c.classIds||[]).indexOf(cid)>=0;});var blk=chgs.find(function(c){return c.isBlocked;});if(blk)return Object.assign({},blk,{_ch:true});var les=chgs.find(function(c){return !c._removed;});if(les)return Object.assign({},les,{_ch:true});if(chgs.length>0)return null;var dow=dw(date);if(!dow)return null;return B.find(function(e){return e.day===dow&&e.period===p&&(e.classIds||[]).indexOf(cid)>=0;})||null;}return B.find(function(e){return e.day===day&&e.period===p&&(e.classIds||[]).indexOf(cid)>=0;})||null;}',
+    'function ge(day,date,p){if(dm)return viewLessonAt(SV,date,p,"c",cid);return B.find(function(e){return e.day===day&&e.period===p&&(e.classIds||[]).indexOf(cid)>=0;})||null;}',
     'function render(){',
     '  var DAYS=["月","火","水","木","金"];',
     '  var dates=Array.from({length:5},function(_,i){return ad(wk,i);});',
@@ -6700,7 +6746,7 @@ function exportHtml(schoolName,classes,teachers,base,changes,cid,label){
 }
 
 // ── exportTeacherHtml ─────────────────────────────────────────────────────────
-function exportTeacherHtml(schoolName,classes,teachers,base,changes){
+function exportTeacherHtml(schoolName,classes,teachers,base,changes,dayPatterns,abWeekBase){
   const openHtml=(html,filename)=>{
     try{
       const blob=new Blob([html],{type:'text/html;charset=utf-8'});
@@ -6764,6 +6810,8 @@ function exportTeacherHtml(schoolName,classes,teachers,base,changes){
   const sc=[
     'var B='+JSON.stringify(base)+';',
     'var C='+JSON.stringify(changes)+';',
+    'var viewLessonAt='+viewLessonAt.toString()+';',
+    'var SV={base:B,changes:C,dayPatterns:'+JSON.stringify(dayPatterns||[])+',abWeekBase:'+JSON.stringify(abWeekBase||"")+'};',
     'var T='+JSON.stringify(teachers.map(t=>({id:t.id,name:t.name})))+';',
     'var CLS='+JSON.stringify(classes.map(c=>({id:c.id,name:c.name})))+';',
     'var SC='+SC+';',
@@ -6785,17 +6833,11 @@ function exportTeacherHtml(schoolName,classes,teachers,base,changes){
     '  return DAYS.map(function(d,i){return{label:d+"曜日",di:i};});',
     '}',
     'function gec(col,p,cid){',
-    '  if(dm){var ch=C.find(function(c){return c.date===col.date&&c.period===p&&(c.classIds||[]).indexOf(cid)>=0;});',
-    '    if(ch)return Object.assign({},ch,{_ch:true});',
-    '    var dv=dw(col.date);if(!dv)return null;',
-    '    return B.find(function(e){return e.day===dv&&e.period===p&&(e.classIds||[]).indexOf(cid)>=0;})||null;}',
+    '  if(dm)return viewLessonAt(SV,col.date,p,"c",cid);',
     '  return B.find(function(e){return e.day===DAYS[col.di]&&e.period===p&&(e.classIds||[]).indexOf(cid)>=0;})||null;',
     '}',
     'function getT(col,p,tid){',
-    '  if(dm){var ch=C.find(function(c){return c.date===col.date&&c.period===p&&(c.teacherIds||[]).indexOf(tid)>=0;});',
-    '    if(ch)return Object.assign({},ch,{_ch:true});',
-    '    var dv=dw(col.date);if(!dv)return null;',
-    '    return B.find(function(e){return e.day===dv&&e.period===p&&(e.teacherIds||[]).indexOf(tid)>=0;})||null;}',
+    '  if(dm)return viewLessonAt(SV,col.date,p,"t",tid);',
     '  return B.find(function(e){return e.day===DAYS[col.di]&&e.period===p&&(e.teacherIds||[]).indexOf(tid)>=0;})||null;',
     '}',
     'function cellH(e,shT,shC){',
@@ -6857,7 +6899,7 @@ function exportTeacherHtml(schoolName,classes,teachers,base,changes){
 }
 
 // ── StudentView ───────────────────────────────────────────────────────────────
-function StudentView({schoolName,classes,teachers,base,changes,isLocked,lockedClassId,publishedAt,onExit}){
+function StudentView({schoolName,classes,teachers,base,changes,dayPatterns,abWeekBase,isLocked,lockedClassId,publishedAt,onExit}){
   const DAYS_SV=["月","火","水","木","金"],PERIODS_SV=[1,2,3,4,5,6];
   const localStrSV=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
   const todaySV=()=>localStrSV(new Date());
@@ -6865,7 +6907,6 @@ function StudentView({schoolName,classes,teachers,base,changes,isLocked,lockedCl
   const getMonSV=ds=>{const d=new Date(ds+"T00:00:00"),w=d.getDay();d.setDate(d.getDate()+(w===0?-6:1-w));return localStrSV(d);};
   const fmtWeekSV=m=>{const s=new Date(m+"T00:00:00"),e=new Date(addDSV(m,4)+"T00:00:00");return`${s.getFullYear()}年 ${s.getMonth()+1}/${s.getDate()}（月）〜${e.getMonth()+1}/${e.getDate()}（金）`;};
   const fmtMDSV=ds=>{const d=new Date(ds+"T00:00:00");return`${d.getMonth()+1}/${d.getDate()}`;};
-  const dowOfSV=ds=>{const w=new Date(ds+"T00:00:00").getDay();return(w>=1&&w<=5)?DAYS_SV[w-1]:null;};
   const cnSV=id=>classes.find(c=>c.id===id)?.name||id;
   const tnSV=id=>(teachers||[]).find(t=>t.id===id)?.name||id;
   const SC_SV={"国語":"#FDE8E8","数学":"#DBEAFE","英語":"#D1FAE5","理科":"#DCFCE7","社会":"#FEF9C3","音楽":"#EDE9FE","美術":"#FEE2CC","体育":"#BAE6FD","技術":"#CCFBF1","家庭":"#FCE7F3","道徳":"#E0F2FE","学活":"#F3E8FF","総合":"#FEF3C7","生活":"#ECFDF5","自立":"#E0F7FA","図工":"#FFFBEB"};
@@ -6882,11 +6923,7 @@ function StudentView({schoolName,classes,teachers,base,changes,isLocked,lockedCl
 
   const getEntry=(col,p)=>{
     if(dm){
-      const dt=col.date;
-      const chg=changes.find(c=>c.date===dt&&c.period===p&&(c.classIds||[]).includes(selCls));
-      if(chg)return{...chg,_ch:true};
-      const dow=dowOfSV(dt);if(!dow)return null;
-      return base.find(e=>e.day===dow&&e.period===p&&(e.classIds||[]).includes(selCls))||null;
+      return viewLessonAt({base,changes,dayPatterns,abWeekBase},col.date,p,"c",selCls); // 【v8_8_7】
     }
     return base.find(e=>e.day===DAYS_SV[col.di]&&e.period===p&&(e.classIds||[]).includes(selCls))||null;
   };
@@ -6933,7 +6970,7 @@ function StudentView({schoolName,classes,teachers,base,changes,isLocked,lockedCl
           <div style={{display:"flex",flexDirection:"column",gap:6}}>
             <div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 12px",background:"white",borderRadius:6,border:"1px solid #D1FAE5"}}>
               <span style={{fontSize:12,fontWeight:700,color:"#374151",flex:1}}>全学級共通（学級選択付き）</span>
-              <button onClick={()=>exportHtml(schoolName,classes,teachers,base,changes,null,'全学級共通')}
+              <button onClick={()=>exportHtml(schoolName,classes,teachers,base,changes,null,'全学級共通',dayPatterns,abWeekBase)}
                 style={{padding:"5px 14px",background:"#15803D",color:"white",border:"none",borderRadius:5,cursor:"pointer",fontSize:12,fontWeight:700}}>
                 📥 ダウンロード
               </button>
@@ -6942,7 +6979,7 @@ function StudentView({schoolName,classes,teachers,base,changes,isLocked,lockedCl
               <div key={c.id} style={{display:"flex",alignItems:"center",gap:8,padding:"8px 12px",background:"white",borderRadius:6,border:"1px solid #D1FAE5"}}>
                 <span style={{fontSize:12,fontWeight:700,color:"#1E293B",flex:1}}>{c.name}専用</span>
                 <span style={{fontSize:11,color:"#9CA3AF"}}>クラス固定・切替不可</span>
-                <button onClick={()=>exportHtml(schoolName,classes,teachers,base,changes,c.id)}
+                <button onClick={()=>exportHtml(schoolName,classes,teachers,base,changes,c.id,undefined,dayPatterns,abWeekBase)}
                   style={{padding:"5px 14px",background:"#15803D",color:"white",border:"none",borderRadius:5,cursor:"pointer",fontSize:12,fontWeight:700}}>
                   📥 ダウンロード
                 </button>
@@ -7024,7 +7061,7 @@ function StudentView({schoolName,classes,teachers,base,changes,isLocked,lockedCl
 }
 
 // ── TeacherView ───────────────────────────────────────────────────────────────
-function TeacherView({schoolName,classes,teachers,base,changes,publishedAt,onExit,onLogout}){
+function TeacherView({schoolName,classes,teachers,base,changes,dayPatterns,abWeekBase,publishedAt,onExit,onLogout}){
   const DAYS_TV=["月","火","水","木","金"],PERIODS_TV=[1,2,3,4,5,6];
   const localStrTV=d=>d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
   const todayTV=()=>localStrTV(new Date());
@@ -7032,7 +7069,6 @@ function TeacherView({schoolName,classes,teachers,base,changes,publishedAt,onExi
   const getMonTV=ds=>{const d=new Date(ds+"T00:00:00"),w=d.getDay();d.setDate(d.getDate()+(w===0?-6:1-w));return localStrTV(d);};
   const fmtWeekTV=m=>{const s=new Date(m+"T00:00:00"),e=new Date(addDTV(m,4)+"T00:00:00");return s.getFullYear()+"年 "+(s.getMonth()+1)+"/"+s.getDate()+"（月）〜"+(e.getMonth()+1)+"/"+e.getDate()+"（金）";};
   const fmtMDTV=ds=>{const d=new Date(ds+"T00:00:00");return(d.getMonth()+1)+"/"+d.getDate();};
-  const dowOfTV=ds=>{const w=new Date(ds+"T00:00:00").getDay();return(w>=1&&w<=5)?DAYS_TV[w-1]:null;};
   const cn=id=>classes.find(c=>c.id===id)?.name||id;
   const tn=id=>(teachers||[]).find(t=>t.id===id)?.name||id;
   const gcTV=s=>({"国語":"#FDE8E8","数学":"#DBEAFE","英語":"#D1FAE5","理科":"#DCFCE7","社会":"#FEF9C3","音楽":"#EDE9FE","美術":"#FEE2CC","体育":"#BAE6FD","技術":"#CCFBF1","家庭":"#FCE7F3","道徳":"#E0F2FE","学活":"#F3E8FF","総合":"#FEF3C7","生活":"#ECFDF5","自立":"#E0F7FA","図工":"#FFFBEB"})[s]||"#F8F8F8";
@@ -7051,25 +7087,14 @@ function TeacherView({schoolName,classes,teachers,base,changes,publishedAt,onExi
 
   const getEntryByCls=(col,p,cid)=>{
     if(dm){
-      const chgs=changes.filter(c=>c.date===col.date&&c.period===p&&(c.classIds||[]).includes(cid));
-      // isBlocked（行事・欠課）を優先
-      const blocked=chgs.find(c=>c.isBlocked);
-      if(blocked)return{...blocked,_ch:true};
-      const lesson=chgs.find(c=>!c._removed);
-      if(lesson)return{...lesson,_ch:true};
-      if(chgs.length>0)return null; // _removedのみ
-      const dow=dowOfTV(col.date);if(!dow)return null;
-      return base.find(e=>e.day===dow&&e.period===p&&(e.classIds||[]).includes(cid))||null;
+      return viewLessonAt({base,changes,dayPatterns,abWeekBase},col.date,p,"c",cid); // 【v8_8_7】
     }
     return base.find(e=>e.day===DAYS_TV[col.di]&&e.period===p&&(e.classIds||[]).includes(cid))||null;
   };
 
   const getEntryByTid=(col,p,tid)=>{
     if(dm){
-      const chg=changes.find(c=>c.date===col.date&&c.period===p&&(c.teacherIds||[]).includes(tid));
-      if(chg)return{...chg,_ch:true};
-      const dow=dowOfTV(col.date);if(!dow)return null;
-      return base.find(e=>e.day===dow&&e.period===p&&(e.teacherIds||[]).includes(tid))||null;
+      return viewLessonAt({base,changes,dayPatterns,abWeekBase},col.date,p,"t",tid); // 【v8_8_7】
     }
     return base.find(e=>e.day===DAYS_TV[col.di]&&e.period===p&&(e.teacherIds||[]).includes(tid))||null;
   };
@@ -7111,7 +7136,7 @@ function TeacherView({schoolName,classes,teachers,base,changes,publishedAt,onExi
         <span style={{fontWeight:700,fontSize:15,flex:1}}>{schoolName} 時間割 — 教員ビュー</span>
         <span style={{fontSize:12,background:"rgba(255,255,255,0.15)",borderRadius:4,padding:"3px 10px"}}>👀 閲覧専用</span>
         {publishedAt&&<span style={{fontSize:11,color:"rgba(255,255,255,0.7)"}}>最終更新：{(()=>{const d=new Date(publishedAt);return`${d.getFullYear()}/${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;})()}</span>}
-        <button onClick={()=>exportTeacherHtml(schoolName,classes,teachers,base,changes)}
+        <button onClick={()=>exportTeacherHtml(schoolName,classes,teachers,base,changes,dayPatterns,abWeekBase)}
           style={{background:"rgba(255,255,255,0.2)",border:"1px solid rgba(255,255,255,0.4)",color:"white",padding:"4px 12px",borderRadius:4,cursor:"pointer",fontSize:12,fontWeight:700}}>
           📥 HTML書き出し
         </button>
