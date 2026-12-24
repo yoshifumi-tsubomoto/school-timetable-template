@@ -1,6 +1,6 @@
 # コマナビ 仕様書（直したい先生と、手伝う Claude のために）
 
-**対象の版：v8_8_8**（ソースコード：`src/`・`gas/`・`supabase/`）
+**対象の版：v8_8_9**（ソースコード：`src/`・`gas/`・`supabase/`）
 
 この仕様書とソースコードを Claude に渡し、「こう直したい」と頼むためのものです。
 
@@ -131,4 +131,4 @@ grep -nE "^(export )?(default )?function |^// ── " src/App.jsx
 [guide/kaizou.md](../guide/kaizou.md)。入れ直すときは、もとの版と直した版のちがい（`git diff` か `moto/src` との差、`【自校】` の印）を出し、新しい `App.jsx` に1つずつ入れ直す。新しい `App.jsx` に古い `App.jsx` を上書きしない。
 
 ## 7. ライセンス
-Apache License 2.0。著者名（坪本 吉史）を残す。人に渡すときは、もとの版（v8_8_8）と、どこを変えたかを書く。
+Apache License 2.0。著者名（坪本 吉史）を残す。人に渡すときは、もとの版（v8_8_9）と、どこを変えたかを書く。
