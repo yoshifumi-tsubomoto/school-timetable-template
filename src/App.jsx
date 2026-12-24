@@ -25,7 +25,7 @@ const STORE_KIND=(import.meta.env&&import.meta.env.VITE_STORE)==="sheets"?"sheet
 
 // ── アプリのバージョン ───────────────────────────────────────────────────────
 // ヘッダーの学校名のとなりに表示される。新しい版を出すたびにこの値を更新する。
-const APP_VERSION="8_8_7";
+const APP_VERSION="8_8_8";
 // 【v8_7_40】プレビューのときだけ、コミット番号の先頭7文字（vite.config.js で埋め込み）。本番では空
 const BUILD_TAG=(typeof __BUILD_TAG__!=="undefined"&&__BUILD_TAG__)||"";
 
@@ -1683,8 +1683,12 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     const patDay=getPatDay(date,p);
     const patPer=getPatPeriod(date,p);
     const isCustom=patDay!==dowOf(date)||patPer!==p;
+    // 【v8_8_8】ただし、その日に入れた補欠・動かした授業は、振り替えの授業より先に出す。動かしたもとの授業は出さない（授業者別の画面・閲覧用の画面と同じ）
     if(isCustom){
-      const entry=base.find(e=>e.day===patDay&&e.period===patPer&&e.classIds.includes(cid)&&isABVisible(e))||null;
+      const put=chgs.find(c=>!c._removed&&!c.isBlocked);
+      if(put)return[{...put,day:dowOf(date),_ch:true}];
+      const gone=b=>chgs.some(c=>c._removed&&(!(c.teacherIds||[]).length||c.teacherIds.some(t=>(b.teacherIds||[]).includes(t))));
+      const entry=base.find(e=>e.day===patDay&&e.period===patPer&&e.classIds.includes(cid)&&isABVisible(e)&&!gone(e))||null;
       if(entry) return[{...entry,_pat:true,_patDay:patDay,_patPeriod:patPer}];
     }
 
@@ -1747,7 +1751,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
     const map=new Map();
     const addConflict=(id,tid,withEntry)=>{
       const cur=map.get(id)||[];
-      if(!cur.find(c=>c.tid===tid&&c.withEntry.id===withEntry.id))
+      if(!cur.find(c=>c.tid===tid&&c.withEntry.id===withEntry.id&&c.withEntry._k===withEntry._k))
         map.set(id,[...cur,{tid,withEntry}]);
     };
     const all=dateMode
@@ -1765,13 +1769,16 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
             (c.classIds||[]).forEach(x=>s.add(x));
             replacedCidsByPeriod.set(c.period,s);
           });
-          return[...chgE.filter(e=>!e._removed),...base.filter(e=>{
-            if(e.day!==d)return false;
-            const replacedCids=replacedCidsByPeriod.get(e.period);
-            if(!replacedCids)return true;
+          // 【v8_8_8】日課を振り替えた時間は、振り替え先の曜日・時限の授業で調べる（その日に行わない授業との重複を出さない）
+          const inPat=(e,pp)=>e.day===getPatDay(dt,pp)&&e.period===getPatPeriod(dt,pp);
+          const pps=[...new Set([...PERIODS,...base.map(e=>e.period)])];
+          const baseOfDay=pps.flatMap(pp=>base.filter(e=>{
+            if(!inPat(e,pp))return false;
+            const replacedCids=replacedCidsByPeriod.get(pp);
             // 打ち消し or 補欠で置き換えられたクラスのbaseは除外
-            return!e.classIds.some(x=>replacedCids.has(x));
-          })].map(e=>({...e,_k:`${dt}|${e.period}`}));
+            return!replacedCids||!e.classIds.some(x=>replacedCids.has(x));
+          }).map(e=>({...e,period:pp})));
+          return[...chgE.filter(e=>!e._removed),...baseOfDay].map(e=>({...e,_k:`${dt}|${e.period}`}));
         })
       :base.map(e=>({...e,_k:`${e.day}|${e.period}`}));
     all.filter(e=>!e.isBlocked&&!e._removed).forEach(e=>(e.teacherIds||[]).forEach(tid=>{
@@ -1781,7 +1788,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         const aW=e.altWeek,bW=seen[k].entry?.altWeek;
         if(aW&&bW&&aW!==bW){seen[k]={id:e.id,entry:e};return;}
         addConflict(seen[k].id,tid,e);
-        addConflict(e.id,tid,seen[k]);
+        addConflict(e.id,tid,seen[k].entry);
       }else seen[k]={id:e.id,entry:e};
     }));
 
@@ -1795,8 +1802,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           if(!(m.teacherIds||[]).includes(tid))return;
           const cur=map.get(e.id)||[];
           const dummyId=`mtg-${m.id}-${tid}`;
-          if(!cur.find(c=>c.withEntry.id===dummyId)){
-            map.set(e.id,[...cur,{tid,withEntry:{id:dummyId,_isMeeting:true,_meetingName:m.name,classIds:[],teacherIds:[tid],subject:`【会議】${m.name}`}}]);
+          if(!cur.find(c=>c.withEntry.id===dummyId&&c.withEntry._k===e._k)){
+            map.set(e.id,[...cur,{tid,withEntry:{id:dummyId,_k:e._k,_isMeeting:true,_meetingName:m.name,classIds:[],teacherIds:[tid],subject:`【会議】${m.name}`}}]);
           }
         });
       });
@@ -1813,8 +1820,8 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
         if(!isSlotAvailable(teacher,eDay,ePer,eDate,teacherDateOverrides)){
           const cur=map.get(e.id)||[];
           const dummyId=`absent-${tid}-${eDay}-${ePer}`;
-          if(!cur.find(c=>c.withEntry.id===dummyId)){
-            map.set(e.id,[...cur,{tid,withEntry:{id:dummyId,_isAbsent:true,classIds:[],teacherIds:[tid],subject:`【不在】${eDay}曜${ePer}限`}}]);
+          if(!cur.find(c=>c.withEntry.id===dummyId&&c.withEntry._k===e._k)){
+            map.set(e.id,[...cur,{tid,withEntry:{id:dummyId,_k:e._k,_isAbsent:true,classIds:[],teacherIds:[tid],subject:`【不在】${eDay}曜${ePer}限`}}]);
           }
         }
       });
@@ -1843,10 +1850,10 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           if(sharedCids.length>0){
             sharedCids.forEach(cid=>{
               const cura=map.get(a.id)||[];
-              if(!cura.find(c=>c.withEntry.id===b.id&&c.cid===cid))
+              if(!cura.find(c=>c.withEntry.id===b.id&&c.withEntry._k===b._k&&c.cid===cid))
                 map.set(a.id,[...cura,{cid,withEntry:b}]);
               const curb=map.get(b.id)||[];
-              if(!curb.find(c=>c.withEntry.id===a.id&&c.cid===cid))
+              if(!curb.find(c=>c.withEntry.id===a.id&&c.withEntry._k===a._k&&c.cid===cid))
                 map.set(b.id,[...curb,{cid,withEntry:a}]);
             });
           }
@@ -1856,7 +1863,9 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
 
     return map;
     }catch(err){console.error("conflicts useMemo error:",err);return new Map();}
-  },[base,changes,dateMode,dates,meetings,teachers,teacherDateOverrides]);
+  },[base,changes,dateMode,dates,dayPatterns,meetings,teachers,teacherDateOverrides]);
+  // 【v8_8_8】そのマス（日付・時限）で重なっているか。日課を振り替えると、同じ授業が週に2回出るので、番号だけでは決めない
+  const conflAt=(id,date,p)=>{const l=conflicts.get(id);return!!l&&(!dateMode||l.some(c=>!c.withEntry._k||c.withEntry._k===`${date}|${p}`));};
 
   // "tid|day|period" → meeting[] のマップ（教員ビューのセルに会議バッジを表示）
   const meetingCellMap=useMemo(()=>{
@@ -4572,14 +4581,18 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
       const ent=[...base,...changes].find(e=>e.id===id);
       const cid=ent&&(ent.classIds||[])[0];
       if(!cid)return;
-      const day=ent.day||(ent.date?dowOf(ent.date):null);
-      if(!day)return;
-      const key=`${cid}|${day}|${ent.period}`;
-      if(seen.has(key))return;
-      seen.add(key);list.push({cid,day,period:ent.period});
+      // 【v8_8_8】日課を振り替えた授業は、実際に行う日・時限のマスへ移る
+      info.forEach(c=>{
+        const[at,pp]=String(c.withEntry._k||"").split("|");
+        const day=dateMode?dowOf(at):at,period=Number(pp);
+        if(!day||!period)return;
+        const key=`${cid}|${day}|${period}`;
+        if(seen.has(key))return;
+        seen.add(key);list.push({cid,day,period});
+      });
     });
     return list;
-  },[conflicts,base,changes]);
+  },[conflicts,base,changes,dateMode]);
   const[conflictJumpIdx,setConflictJumpIdx]=useState(0);
   const pulseClearTimer=useRef(null);
   // 押すたびに、次の重複箇所へ。学級を切り替えて、その駒を数秒間点滅させる。
@@ -5860,9 +5873,9 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                       // base と changes の両方を見て、重複ペアの取りこぼしを防ぐ。
                       const _slotEnts=dateMode
                         ?[...changes.filter(ch=>ch.date===c.date&&ch.period===p&&(ch.classIds||[]).includes(selCls)&&!ch._removed),
-                          ...base.filter(b=>b.day===dayKey&&b.period===p&&(b.classIds||[]).includes(selCls)&&isABVisible(b))]
+                          ...base.filter(b=>b.day===getPatDay(c.date,p)&&b.period===getPatPeriod(c.date,p)&&(b.classIds||[]).includes(selCls)&&isABVisible(b))]
                         :(allBaseEntries||[]);
-                      const cellConflict=(e&&conflicts.has(e.id))||_slotEnts.some(x=>x&&conflicts.has(x.id));
+                      const cellConflict=(e&&conflAt(e.id,c.date,p))||_slotEnts.some(x=>x&&conflAt(x.id,c.date,p));
                       // 複数isBlockedの場合はMultiCell、それ以外はCellTD
                       if(dateMode&&entries.filter(Boolean).length>1&&entries.every(x=>x?.isBlocked)){
                         return(
@@ -5968,7 +5981,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                       const dayKey=dateMode?dowOf(c.date):activeDays[c.di];
                       const es=dateMode?gEs(c.date,p,selTch,true):gEs(dayKey,p,selTch);
                       const day=dateMode?dowOf(c.date):activeDays[c.di];return(
-                      <CellHost render={MultiCell} key={i} entries={es} conflict={es.some(e=>conflicts.has(e.id))} hk={`tv${i}${p}`} isConflictPulse={conflictPulseHks.has(`tv${i}${p}`)}
+                      <CellHost render={MultiCell} key={i} entries={es} conflict={es.some(e=>conflAt(e.id,c.date,p))} hk={`tv${i}${p}`} isConflictPulse={conflictPulseHks.has(`tv${i}${p}`)}
                         dc={{day,period:p,date:c.date||null,matchCid:null,matchTid:selTch}}
                         periodPatternPicker={periodPatternPicker} setPeriodPatternPicker={setPeriodPatternPicker}
                         dayPatterns={dayPatterns} setPeriodPat={setPeriodPat} clearPeriodPat={clearPeriodPat}
@@ -6040,7 +6053,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                                 const es=dateMode?gEs(col.date,p,teacher.id,true):gEs(day,p,teacher.id);
                                 const hk=`dv${dvDay}_${p}${teacher.id}`;
                                 return(
-                                  <CellHost render={MultiCell} key={p} compact entries={es} conflict={es.some(e=>conflicts.has(e.id))} hk={hk} isConflictPulse={conflictPulseHks.has(hk)}
+                                  <CellHost render={MultiCell} key={p} compact entries={es} conflict={es.some(e=>conflAt(e.id,col.date,p))} hk={hk} isConflictPulse={conflictPulseHks.has(hk)}
                                     dc={{day,period:p,date:col.date||null,matchCid:null,matchTid:teacher.id}}
                                     meetingCellMap={meetingCellMap}
                                     onClick={()=>{openModal(es[0]||null,{day,period:p,teacherId:teacher.id,date:col.date||null,hk});setLastEdited(hk);}}/>
@@ -6138,7 +6151,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                         const dayKey=dateMode?dowOf(col.date):activeDays[selDi];
                         const es=dateMode?gEs(col.date,p,teacher.id,true):gEs(dayKey,p,teacher.id);
                         return(
-                          <CellHost render={MultiCell} key={teacher.id} entries={es} conflict={es.some(e=>conflicts.has(e.id))} hk={`dv${dvDay}_${p}${teacher.id}`} isConflictPulse={conflictPulseHks.has(`dv${dvDay}_${p}${teacher.id}`)}
+                          <CellHost render={MultiCell} key={teacher.id} entries={es} conflict={es.some(e=>conflAt(e.id,col.date,p))} hk={`dv${dvDay}_${p}${teacher.id}`} isConflictPulse={conflictPulseHks.has(`dv${dvDay}_${p}${teacher.id}`)}
                             dc={{day,period:p,date:col.date||null,matchCid:null,matchTid:teacher.id}}
                             meetingCellMap={meetingCellMap}
                             onClick={()=>{const hk=`dv${dvDay}_${p}${teacher.id}`;openModal(es[0]||null,{day,period:p,teacherId:teacher.id,date:col.date||null,hk});setLastEdited(hk);}}/>
@@ -7281,7 +7294,7 @@ function TeacherView({schoolName,classes,teachers,base,changes,dayPatterns,abWee
 
 // ── ConflictDetail ────────────────────────────────────────────────────────────
 function ConflictDetail({id,conflicts,tn,cn,dc,dowOf,dateMode}){
-  const info=conflicts.get(id)||[];
+  const info=(conflicts.get(id)||[]).filter(c=>!dateMode||!dc||!dc.date||!c.withEntry._k||c.withEntry._k===`${dc.date}|${dc.period}`); // 【v8_8_8】このマスの分だけ
   if(info.length===0)return <div style={{color:"#EF4444",fontSize:9,fontWeight:700}}>⚠重複</div>;
   // 【v8_7_27】行に「点滅の指定」を data-hoverspec(JSON) として埋め込む。
   //   点灯・消灯は最上位の pointermove が判定（mouseenter/leave は使わない＝取りこぼしゼロ）。
