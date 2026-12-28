@@ -25,7 +25,7 @@ const STORE_KIND=(import.meta.env&&import.meta.env.VITE_STORE)==="sheets"?"sheet
 
 // ── アプリのバージョン ───────────────────────────────────────────────────────
 // ヘッダーの学校名のとなりに表示される。新しい版を出すたびにこの値を更新する。
-const APP_VERSION="8_8_8";
+const APP_VERSION="8_8_9";
 // 【v8_7_40】プレビューのときだけ、コミット番号の先頭7文字（vite.config.js で埋め込み）。本番では空
 const BUILD_TAG=(typeof __BUILD_TAG__!=="undefined"&&__BUILD_TAG__)||"";
 
@@ -4761,7 +4761,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                   isClassView:!!dc.matchCid,
                   x:rect.right+4,y:rect.top});
               }}
-              title={dc.matchCid?"この時間の空き（欠課・出張・行事など）を設定する":(isBlk?"出張を取り消す":"この時間を出張にする")} /* 【v8_7_55】印だけでは分からないので、乗せたときに言葉を出す */
+              title={dc.matchCid?"この時間に授業を入れない（欠課・出張・行事など）":(isBlk?"出張を取り消す":"この時間を出張にする")} /* 【v8_7_55】印だけでは分からないので、乗せたときに言葉を出す */
               style={{background:isBlk?"#6B7280":"#374151",color:"white",borderRadius:4,padding:"1px 5px",fontSize:10,cursor:"pointer",lineHeight:"18px",
                 opacity:isBlk?0.85:hov===hk?1:0.2,
                 transition:"opacity 0.15s"}}>
@@ -4779,7 +4779,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
               </div>
             ):<div style={{height:8}}/>}
             <div style={{display:"inline-flex",alignItems:"center",gap:3,background:"rgba(55,65,81,0.88)",color:"white",borderRadius:4,padding:"1px 6px",fontSize:10,fontWeight:700}}>
-              🚫 {entry.note||"空き"}
+              🚫 {entry.note||"授業を入れない"}
             </div>
           </div>
         ):entry?(
@@ -4948,7 +4948,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                   isClassView:!!dc.matchCid,
                   x:rect.right+4,y:rect.top});
               }}
-              title={dc.matchCid?"この時間の空き（欠課・出張・行事など）を設定する":(isBlk?"出張を取り消す":"この時間を出張にする")} /* 【v8_7_55】印だけでは分からないので、乗せたときに言葉を出す */
+              title={dc.matchCid?"この時間に授業を入れない（欠課・出張・行事など）":(isBlk?"出張を取り消す":"この時間を出張にする")} /* 【v8_7_55】印だけでは分からないので、乗せたときに言葉を出す */
               style={{background:isBlk?"#6B7280":"#374151",color:"white",borderRadius:4,padding:"1px 5px",fontSize:10,cursor:"pointer",lineHeight:"18px",
                 opacity:isBlk?0.85:hov===hk?1:0.25,
                 transition:"opacity 0.15s"}}>
@@ -4980,7 +4980,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
             {origBases.length===0&&<div style={{height:4}}/>}
             {blockedEntries.map((be,i)=>(
               <div key={i} style={{display:"inline-flex",alignItems:"center",gap:3,background:"rgba(55,65,81,0.88)",color:"white",borderRadius:4,padding:"1px 6px",fontSize:10,fontWeight:700,marginTop:2,marginRight:2}}>
-                🚫 {be.note||"空き"}
+                🚫 {be.note||"授業を入れない"}
               </div>
             ))}
           </div>
@@ -5545,7 +5545,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
             {da.type==="empty"&&"✓ ここへ移動（空きコマ）"}
             {da.type==="swap"&&`⇄ ${da.swapSubject}（${(da.swapClasses||[]).map(c=>cn(c)).join("・")}）と入れ替え（2コマ変更）`}{da.type==="rotate"&&(da.rotateVia?`🔄 ${da.rotateSubject}と重なります → ${da.rotateSubject}を別の枠へどかす3コマ回転で解決できます（${da.rotateCount}案・3コマ変更）`:`🔄 ${da.rotateSubject}と1対1で入れ替えると重複します → 3コマ回転なら解決できます（${da.rotateCount}案・3コマ変更）`)}{da.type==="chain"&&`🔄 ${da.chainSubject} と3コマ回転候補`}{da.type==="fixable"&&`🧩 ${da.fixNames}と重なります → ${da.fixNames}を別の時間へどかせば解消できます（落とすと重複解消パネル・${da.fixCost}コマ変更）`}
             {da.type==="conflict"&&((da.linkTids||[]).length>0&&[...(da.meetingTids||[]),...(da.unavailTids||[])].every(t=>da.linkTids.includes(t))?`🔗 連動の相手の${da.linkTids.map(tid=>tn(tid)).join("・")}先生は、この時限に${(da.meetingTids||[]).length?"会議があります":"不在です"}（いっしょに動くので置けません）`:da.meetingTids?.length>0?`📋 ${da.meetingTids.map(tid=>tn(tid)).join("・")}先生はこの時限に会議があります`:da.unavailTids?.length>0?`🚫 ${da.unavailTids.map(tid=>tn(tid)).join("・")}先生はこの時限に不在です`:da.conflictClasses?.length>0?`⚠ ${da.conflictClasses.map(c=>cn(c)).join("・")}が重複します`:"⚠ 先生が重複します")}{fixTarget(da)&&(da.fixNone?"（すぐ使えるどかし先は見つかりません。落とすとパネルで探せます）":"（止めると解消できるか調べます）")}
-            {da.type==="blocked"&&(da.same?"🚫 同じ授業（教科・学級・先生が同じ）なので、入れ替えても時間割は変わりません":da.blockNote?`🚫 ${da.blockNote}の時間には移動できません`:"🚫 空きコマには移動できません")}
+            {da.type==="blocked"&&(da.same?"🚫 同じ授業（教科・学級・先生が同じ）なので、入れ替えても時間割は変わりません":da.blockNote?`🚫 ${da.blockNote}の時間には移動できません`:"🚫 授業を入れない時間には移動できません")}
             {da.type==="linkwarn"&&(da.why?`🔗⚠ ${da.why} → 落とすとリンクが外れます`:`🔗⚠ 連動中の「${da.linkNames}」の移動先も塞がっています → ドロップするとリンクが外れます`)}{da.type==="linkswap"&&`🔗↩ ${da.blockerNames}を${da.srcDay}曜${da.srcPeriod}限に退かして連動移動できます`}
           </DragTip>
         );
@@ -6173,7 +6173,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
           <span style={{background:"#FEE2E2",color:"#DC2626",padding:"1px 7px",borderRadius:3,fontSize:11,border:"1px solid #FECACA",fontWeight:700}}>補欠</span>
           <span style={{background:"#EDE9FE",color:"#6366F1",padding:"1px 7px",borderRadius:3,fontSize:11,border:"1px solid #DDD6FE",fontWeight:700}}>合同</span>
           <span style={{background:"#CFFAFE",color:"#0891B2",padding:"1px 7px",borderRadius:3,fontSize:11,border:"1px solid #A5F3FC",fontWeight:700}}>TT</span>
-          <span style={{background:"repeating-linear-gradient(45deg,#F3F4F6,#F3F4F6 4px,#E5E7EB 4px,#E5E7EB 8px)",color:"#6B7280",padding:"1px 7px",borderRadius:3,fontSize:11,border:"1px solid #D1D5DB",fontWeight:700}}>🚫 空き</span>
+          <span style={{background:"repeating-linear-gradient(45deg,#F3F4F6,#F3F4F6 4px,#E5E7EB 4px,#E5E7EB 8px)",color:"#6B7280",padding:"1px 7px",borderRadius:3,fontSize:11,border:"1px solid #D1D5DB",fontWeight:700}}>🚫 授業を入れない</span>
         </div>
         <div style={{marginTop:5,fontSize:11,color:"#94A3B8"}}>基本{base.length}コマ ／ 変更{changes.length}件 ／ {classes.length}学級 ／ {teachers.length}名</div>
         </div>
@@ -6386,7 +6386,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
             <div onClick={e=>e.stopPropagation()}
               style={{position:"fixed",top,left,zIndex:10000,background:"white",border:"2px solid #374151",
                 borderRadius:8,padding:"10px 12px",boxShadow:"0 8px 32px rgba(0,0,0,0.25)",minWidth:200,maxHeight:"80vh",overflowY:"auto"}}>
-              <div style={{fontSize:11,fontWeight:700,color:"#374155",marginBottom:7}}>🚫 空きの理由</div>
+              <div style={{fontSize:11,fontWeight:700,color:"#374155",marginBottom:7}}>🚫 授業を入れない理由</div>
               {blockPicker.classIds?.length>0&&(
                 <div style={{fontSize:10,color:"#6B7280",marginBottom:6,padding:"3px 6px",background:"#F3F4F6",borderRadius:4}}>
                   対象：{blockPicker.classIds.map(c=>cn(c)).join("・")}
@@ -6398,7 +6398,7 @@ export default function App({user,authDebug,onLogout,classParam,modeParam,isAdmi
                 setChangesH(p=>p.filter(x=>!(x.date===blockPicker.date&&x.period===blockPicker.period&&cids.some(cid=>(x.classIds||[]).includes(cid))&&x.isBlocked)));
                 setBlockPicker(null);
               }} style={{display:"block",width:"100%",textAlign:"left",padding:"5px 10px",marginBottom:6,border:"1.5px solid #BBF7D0",borderRadius:5,cursor:"pointer",fontSize:13,background:"#F0FDF4",color:"#15803D",fontWeight:700}}>
-                ♻ 元に戻す（空き解除）
+                ♻ 元に戻す（授業を入れられる）
               </button>
               <div style={{fontSize:10,color:"#6B7280",marginBottom:5}}>理由：</div>
               {[{r:"欠課",icon:"📋"},{r:"出張",icon:"🚙"},{r:"行事",icon:"🎌"},{r:"その他",icon:"📝"}].map(({r,icon})=>(
@@ -6710,7 +6710,7 @@ function exportHtml(schoolName,classes,teachers,base,changes,cid,label,dayPatter
     '      var bg=isBlk?"#F9FAFB":e?gc(e.subject):"#FAFAFA";',
     '      var bl=e&&e._ch?(e.isSubst?"4px solid #EF4444":"4px solid #F59E0B"):"1px solid #D1FAE5";',
     '      h+="<td style=\'background:"+bg+";border:1px solid #D1FAE5;border-left:"+bl+";padding:10px 8px;height:72px;min-width:100px;vertical-align:middle;text-align:center\'>";',
-    '      if(isBlk)h+="<div style=\'display:inline-flex;align-items:center;gap:3px;background:rgba(55,65,81,0.85);color:white;border-radius:4px;padding:2px 8px;font-size:11px;font-weight:700\'>🚫 "+(e.note||"空き")+"</div>";',
+    '      if(isBlk)h+="<div style=\'display:inline-flex;align-items:center;gap:3px;background:rgba(55,65,81,0.85);color:white;border-radius:4px;padding:2px 8px;font-size:11px;font-weight:700\'>🚫 "+(e.note||"授業を入れない")+"</div>";',
     '      else if(e){if(e._ch)h+="<div class=\'bd "+(e.isSubst?"bs":"bc")+"\'>"+(e.isSubst?"補欠":"変更")+"</div>";',
     '        h+="<div class=\'sj\'>"+e.subject+"</div>";',
     '        h+="<div class=\'tc\'>"+(e.teacherIds||[]).map(tn).join("・")+"先生</div>";',
@@ -7124,7 +7124,7 @@ function TeacherView({schoolName,classes,teachers,base,changes,dayPatterns,abWee
     if(e.isBlocked)return(
       <div>
         <div style={{display:"inline-flex",alignItems:"center",gap:3,background:"rgba(55,65,81,0.85)",color:"white",borderRadius:4,padding:"2px 7px",fontSize:10,fontWeight:700}}>
-          🚫 {e.note||"空き"}
+          🚫 {e.note||"授業を入れない"}
         </div>
       </div>
     );
@@ -7512,7 +7512,7 @@ function EditModal({modal,base,changes,teachers,classes,subjects,dateMode,substS
                 <label style={{display:"flex",alignItems:"center",gap:10,padding:"12px 14px",background:isBlocked?"#374151":"#FAFAFA",cursor:"pointer"}}>
                   <input type="checkbox" checked={isBlocked} onChange={e=>setIsBlocked(e.target.checked)} style={{width:18,height:18,accentColor:"#374151",flexShrink:0}}/>
                   <div>
-                    <div style={{fontWeight:700,fontSize:14,color:isBlocked?"white":"#1F2937"}}>🚫 この時限を空きにする</div>
+                    <div style={{fontWeight:700,fontSize:14,color:isBlocked?"white":"#1F2937"}}>🚫 この時限に授業を入れない</div>
                     <div style={{fontSize:11,color:isBlocked?"#D1D5DB":"#9CA3AF",marginTop:1}}>出張・研修・会議・振替などで授業に入れない場合</div>
                   </div>
                 </label>
@@ -7714,7 +7714,7 @@ function EditModal({modal,base,changes,teachers,classes,subjects,dateMode,substS
         </div>
         <div style={{padding:"12px 20px",borderTop:"1px solid #F1F5F9",display:"flex",gap:6,flexShrink:0}}>
           <button onClick={save} disabled={!canSave} style={{flex:1,padding:"10px",background:!canSave?"#E2E8F0":tab==="change"?(isBlocked?"#374151":"#F59E0B"):"#1E3A5F",color:!canSave?"#94A3B8":"white",border:"none",borderRadius:6,cursor:canSave?"pointer":"not-allowed",fontSize:14,fontWeight:700}}>
-            {tab==="change"?(isBlocked?"🚫 空きで保存":"💾 変更を保存"):"💾 基本を保存"}
+            {tab==="change"?(isBlocked?"🚫 授業を入れない（保存）":"💾 変更を保存"):"💾 基本を保存"}
           </button>
           {existChg&&<button onClick={()=>onClearChange(existChg.id)} style={{padding:"10px 12px",background:"#FEE2E2",color:"#DC2626",border:"1px solid #FECACA",borderRadius:6,cursor:"pointer",fontSize:12,fontWeight:600,whiteSpace:"nowrap"}} title="この日・この時限に入れた変更（授業の変更・補欠・出張など）を消して、基本時間割どおりに戻します">変更を消す</button>}{/* 【v8_7_67】「取消」→「変更を消す」。ヘッダーの「取消」（操作を1つ戻す）と区別する */}
           {tab==="base"&&baseEntry&&baseEntry.altWeek&&(
@@ -9243,7 +9243,7 @@ function HolidayImportModal({classes,changes,onApply,onRemoveBlocked,onClose,inl
                     <span style={{fontWeight:700,color:"#15803D"}}>✓ 登録内容：</span>
                     <span style={{color:"#374151"}}><b>{selected.length}</b>日間 × <b>{selCids.size}</b>学級 × <b>{selPeriods.size}</b>時限 ＝ </span>
                     <span style={{fontWeight:700,color:"#DC2626",fontSize:14}}>{totalCells}コマ</span>
-                    <span style={{color:"#94A3B8",marginLeft:6,fontSize:11}}>を空きに設定</span>
+                    <span style={{color:"#94A3B8",marginLeft:6,fontSize:11}}>に授業を入れない</span>
                   </>
                 ):(
                   <span style={{color:"#94A3B8"}}>
@@ -9811,7 +9811,7 @@ function BatchBlockModal({classes,wkStart,changes,onApply,onRemoveBlocked,onAppl
           )}
           {/* 設定タイプ */}
             <div style={{marginBottom:16,display:"flex",gap:8}}>
-              {[{v:"block",l:"🚫 空きに設定",c:"#DC2626",bg:"#FEF2F2"},{v:"remove",l:"♻ 設定を解除",c:"#15803D",bg:"#F0FDF4"}].map(({v,l,c,bg})=>(
+              {[{v:"block",l:"🚫 授業を入れない",c:"#DC2626",bg:"#FEF2F2"},{v:"remove",l:"♻ 設定を解除",c:"#15803D",bg:"#F0FDF4"}].map(({v,l,c,bg})=>(
                 <button key={v} onClick={()=>setMode(v)}
                   style={{flex:1,padding:"10px",border:`2px solid ${mode===v?c:"#E2E8F0"}`,borderRadius:8,cursor:"pointer",
                     fontSize:13,fontWeight:mode===v?700:400,background:mode===v?bg:"white",color:mode===v?c:"#64748B"}}>
@@ -9922,7 +9922,7 @@ function BatchBlockModal({classes,wkStart,changes,onApply,onRemoveBlocked,onAppl
 
             {/* プレビュー */}
             <div style={{padding:"10px 14px",background:mode==="block"?"#FEF2F2":"#F0FDF4",border:`1px solid ${mode==="block"?"#FECACA":"#BBF7D0"}`,borderRadius:8,fontSize:12,color:"#374151"}}>
-              <span style={{fontWeight:700,color:mode==="block"?"#DC2626":"#15803D"}}>{mode==="block"?"🚫 空きに設定":"♻ 解除"}：</span>
+              <span style={{fontWeight:700,color:mode==="block"?"#DC2626":"#15803D"}}>{mode==="block"?"🚫 授業を入れない":"♻ 解除"}：</span>
               <span> {selDates.size}日 × {selCids.size}学級 × {selPeriods.size}時限 = </span>
               <span style={{fontWeight:700}}>{selDates.size*selCids.size*selPeriods.size}コマ</span>
               {mode==="block"&&<span style={{color:"#6B7280",marginLeft:6}}>（{reason||"欠課"}）</span>}
@@ -9943,7 +9943,7 @@ function BatchBlockModal({classes,wkStart,changes,onApply,onRemoveBlocked,onAppl
             <div>
               {history.length===0?(
                 <div style={{textAlign:"center",color:"#94A3B8",padding:"40px 0",fontSize:13}}>
-                  空き設定の履歴がありません
+                  授業を入れない設定の履歴がありません
                 </div>
               ):(
                 <div style={{display:"flex",flexDirection:"column",gap:10}}>
@@ -9993,7 +9993,7 @@ function BatchBlockModal({classes,wkStart,changes,onApply,onRemoveBlocked,onAppl
                 fontSize:14,fontWeight:700,
                 background:!canApply?"#E2E8F0":mode==="block"?"#DC2626":"#15803D",
                 color:!canApply?"#94A3B8":"white"}}>
-              {mode==="block"?"🚫 一括で空きに設定":"♻ 設定を一括解除"}
+              {mode==="block"?"🚫 まとめて授業を入れない":"♻ 設定を一括解除"}
             </button>
             <button onClick={onClose}
               style={{padding:"10px 18px",background:"#F1F5F9",color:"#64748B",border:"none",borderRadius:7,cursor:"pointer",fontSize:14,fontWeight:700}}>
@@ -11646,7 +11646,7 @@ function StatsModal({base,changes,classes,subjects,getPatDay,getPatPeriod,onClos
           {result&&tab==='daytime'&&(
             <div>
               <div style={{fontSize:11,color:'#64748B',marginBottom:10}}>
-                全学級の授業コマ数の合計（空き・欠課・行事を除く）
+                全学級の授業コマ数の合計（欠課・行事など、授業を入れない時間を除く）
               </div>
               <table style={{borderCollapse:'collapse',fontSize:13}}>
                 <thead>
