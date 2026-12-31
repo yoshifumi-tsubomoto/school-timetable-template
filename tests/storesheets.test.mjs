@@ -46,7 +46,7 @@ const sample = () => ({
   schoolName: '試し中学校',
   subjects: ['国語', '数学'],
   classes: [{ id: 'c1', name: '1年A組' }, { id: 'c2', name: '1年B組' }],
-  teachers: [{ id: 'T1', name: '山田' }, { id: 'T2', name: '佐藤' }],
+  teachers: [{ id: 'T1', name: 'やつはし' }, { id: 'T2', name: 'こしあん' }],
   base: [{ id: 1, day: '月', period: 1, subject: '国語', classIds: ['c1'], teacherIds: ['T1'] }],
   changes: [{ id: 100, date: '2026-12-01', period: 2, subject: '数学', classIds: ['c2'], teacherIds: ['T2'] }],
   meetings: [],
